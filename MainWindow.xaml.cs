@@ -615,55 +615,6 @@ namespace Devktop
             });
         }
 
-        // 1. Создадим временный список программ для теста (в будущем заменим на поиск ярлыков)
-        private List<string> _installedApps = new List<string> { "Telegram", "Discord", "Steam", "Visual Studio", "Google Chrome" };
-
-        // 2. Этот метод вызывается КАЖДЫЙ РАЗ, когда ты меняешь текст в поиске
-        private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
-        {
-            string query = AppSearchBox.Text.ToLower().Trim();
-
-            // Если поле пустое — прячем выпадающий список и выходим
-            if (string.IsNullOrEmpty(query))
-            {
-                SearchResultsList.Visibility = Visibility.Collapsed;
-                return;
-            }
-
-            // Фильтруем наш список: оставляем только то, что содержит введенные буквы
-            var filtered = _installedApps
-                .Where(app => app.ToLower().Contains(query))
-                .ToList();
-
-            // Если что-то нашли — показываем список результатов, если нет — прячем
-            if (filtered.Any())
-            {
-                SearchResultsList.ItemsSource = filtered;
-                SearchResultsList.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                SearchResultsList.Visibility = Visibility.Collapsed;
-            }
-        }
-
-        // 3. Этот метод вызывается, когда ты кликнул на результат поиска
-        private void OnAppSearchResultClick(object sender, MouseButtonEventArgs e)
-        {
-            if (sender is TextBlock clickedTextBlock)
-            {
-                string chosenApp = clickedTextBlock.Text;
-
-                // Добавляем программу в твой основной список (AppsToOpenList)
-                // Примечание: если у тебя там привязка данных (Binding), то добавлять нужно в твою ObservableCollection
-                AppsToOpenList.Items.Add(chosenApp);
-
-                // Очищаем поиск и прячем результаты
-                AppSearchBox.Text = string.Empty;
-                SearchResultsList.Visibility = Visibility.Collapsed;
-            }
-        }
-
         public void OnAppSearchResultClick(object sender, RoutedEventArgs e)
         {
             // 1. Превращаем отправителя (sender) в кнопку

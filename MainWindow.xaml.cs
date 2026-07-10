@@ -1,13 +1,16 @@
 ﻿using System;
-using System.Collections.Generic; // Чтобы компьютер понял, что такое List
+using System.Collections.Generic; // Для работы со списками List<>
 using System.Diagnostics;
 using System.IO;
+using System.Linq; // Обязательно! Чтобы работал FirstOrDefault и поиск строк
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading.Tasks; // Обязательно! Чтобы работали паузы Task.Delay
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
-using MessageBox = System.Windows.Forms.MessageBox;
+using System.Windows.Media; // Обязательно! Для цветов и кистей в WPF
+using MessageBox = System.Windows.Forms.MessageBox; // Чтобы не путать окна сообщений
 
 namespace Devktop
 {
@@ -18,6 +21,8 @@ namespace Devktop
     {
         private List<AppProfile> _profilesList = new List<AppProfile>();
 
+        public Dictionary<string, string> TempMacros = new Dictionary<string, string>();
+
         private System.Windows.Forms.NotifyIcon _notifyIcon;
 
         // Укажи здесь СВОЙ ник на GitHub и имя СВОЕГО репозитория
@@ -27,6 +32,15 @@ namespace Devktop
         // Внутрь класса MainWindow:
         [DllImport("user32.dll")]
         public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, uint dwExtraInfo);
+
+        // Добавленный метод
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int X, int Y);
+
+        private int _currentTutorialStep = 0; // Счетчик шагов обучения
 
         public MainWindow()
         {
@@ -100,7 +114,11 @@ namespace Devktop
 
         private async void CheckForUpdatesAsync(Version currentVersion)
         {
-            await Task.Delay(1200); // Даем 1.2 секунды пользователю посмотреть на красивую ракету
+            await Task.Delay(1200); // Даем посмотреть на ракету
+
+            // Запоминаем пути к файлам заранее
+            string currentExePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            string newExePath = currentExePath + ".new";
 
             try
             {
@@ -113,49 +131,45 @@ namespace Devktop
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        // Если репозиторий пустой или нет интернета — просто выходим к программе
                         ExitUpdateOverlay();
                         return;
                     }
 
                     string json = await response.Content.ReadAsStringAsync();
 
-                    // Безопасная проверка: а есть ли вообще релизы?
                     if (!json.Contains("\"tag_name\":\""))
                     {
-                        UpdateStatusTxt.Text = "Релизов на сервере пока нет";
-                        await Task.Delay(800);
                         ExitUpdateOverlay();
                         return;
                     }
 
-                    // Парсим версию
                     var tagIndex = json.IndexOf("\"tag_name\":\"") + 12;
                     var tagEndIndex = json.IndexOf("\"", tagIndex);
                     string latestTag = json.Substring(tagIndex, tagEndIndex - tagIndex).Replace("v", "");
                     Version latestVersion = Version.Parse(latestTag);
 
-                    // ПРОВЕРКА: Если на Гитхабе версия НОВЕЕ
+                    // Если есть обновление
                     if (latestVersion > currentVersion)
                     {
-                        // Включаем полосу прогресса!
+                        var result = MessageBox.Show($"Найдена новая версия v{latestVersion}! Сейчас она будет скачана и установлена. \nТекущая версия: v{currentVersion}\n\nХотите продолжить?", "Обновление", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question);
+                        if(result == System.Windows.Forms.DialogResult.No)
+                        {
+                            ExitUpdateOverlay();
+                            return;
+                        }
                         UpdateProgress.Visibility = System.Windows.Visibility.Visible;
                         UpdateStatusTxt.Text = $"Найдена версия v{latestVersion}! Скачиваем...";
 
-                        // Ищем ссылку на файл
                         var assetIndex = json.IndexOf("\"browser_download_url\":\"");
                         var assetEndIndex = json.IndexOf("\"", assetIndex + 24);
                         string downloadUrl = json.Substring(assetIndex + 24, assetEndIndex - (assetIndex + 24));
 
-                        // ПОЧАСОВОЕ СКАЧИВАНИЕ ДЛЯ ИНДИКАТОРА ПРОГРЕССА
                         using (var downloadResponse = await client.GetAsync(downloadUrl, System.Net.Http.HttpCompletionOption.ResponseHeadersRead))
                         {
                             var totalBytes = downloadResponse.Content.Headers.ContentLength ?? -1;
 
                             using (var downloadStream = await downloadResponse.Content.ReadAsStreamAsync())
-                            using (var fileStream = new System.IO.FileStream(
-                                System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName + ".new",
-                                System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                            using (var fileStream = new System.IO.FileStream(newExePath, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
                             {
                                 var buffer = new byte[8192];
                                 long totalReadBytes = 0;
@@ -168,10 +182,7 @@ namespace Devktop
 
                                     if (totalBytes != -1)
                                     {
-                                        // Считаем процент скачивания
                                         int percentage = (int)((totalReadBytes * 100) / totalBytes);
-
-                                        // Обновляем шкалу и текст прямо на лету!
                                         UpdateProgress.Value = percentage;
                                         UpdateStatusTxt.Text = $"Загрузка обновления: {percentage}%";
                                     }
@@ -179,40 +190,63 @@ namespace Devktop
                             }
                         }
 
-                        // Финал: файл скачан!
-                        UpdateStatusTxt.Text = "Готово! Перезапускаем систему...";
-                        await Task.Delay(1000); // Даем прочитать надпись
-
-                        string currentExePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
-                        string newExePath = currentExePath + ".new";
-
-                        // Командный скрипт: ждет секунду, трет старый exe, переименовывает новый и запускает
-                        string cmdCommands = $"/c timeout /t 1 && del \"{currentExePath}\" && ren \"{newExePath}\" \"{System.IO.Path.GetFileName(currentExePath)}\" && start \"\" \"{currentExePath}\"";
-
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        // ФИФТИ-ФИФТИ ЗАЩИТА: Проверяем, что файл реально скачался и существует, прежде чем убивать программу
+                        if (System.IO.File.Exists(newExePath))
                         {
-                            FileName = "cmd.exe",
-                            Arguments = cmdCommands,
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        });
+                            UpdateStatusTxt.Text = "Готово! Перезапускаем систему...";
+                            await Task.Delay(1000);
 
-                        System.Windows.Application.Current.Shutdown();
-                        return;
+                            // Скрипт замены: ждет секунду, удаляет старый, переименовывает новый, запускает
+                            string cmdCommands = $"/c timeout /t 1 && del \"{currentExePath}\" && ren \"{newExePath}\" \"{System.IO.Path.GetFileName(currentExePath)}\" && start \"\" \"{currentExePath}\"";
+
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = "cmd.exe",
+                                Arguments = cmdCommands,
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            });
+
+                            System.Windows.Application.Current.Shutdown();
+                            return;
+                        }
                     }
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine("Ошибка: " + ex.Message);
+                System.Diagnostics.Debug.WriteLine("Ошибка обновления: " + ex.Message);
+
+                // ЕСЛИ СЛУЧИЛАСЬ ОШИБКА (пропал инет) — удаляем недокачанный мусорный файл!
+                if (System.IO.File.Exists(newExePath))
+                {
+                    System.IO.File.Delete(newExePath);
+                }
             }
 
-            // Если обновлений нет, просто идем в программу
+            // Если обновлений нет или произошла ошибка — спокойно идем в программу
             ExitUpdateOverlay();
         }
 
         public void OnSettingsClick(object sender, RoutedEventArgs e)
         {
+            // --- ЛОГИКА ОБУЧЕНИЯ (Настройки открыты - ФИНАЛ) ---
+            if (_currentTutorialStep == 3)
+            {
+                _currentTutorialStep = 0;
+                TutorialOverlay.Visibility = Visibility.Collapsed; // Прячем темный экран
+
+                try
+                {
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(appData, "Devktop", "onboarding_done.txt"), "done");
+                }
+                catch { }
+
+                MessageBox.Show("Обучение пройдено! Ты великолепен. Теперь программа полностью в твоем распоряжении.", "Успех", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Information);
+            }
+
+            AutoStartCheckBox.IsChecked = Properties.Settings.Default.AutoStartEnabled;
             SettingsScreen.Visibility = System.Windows.Visibility.Visible;
             AddProfileScreen.Visibility = System.Windows.Visibility.Collapsed;
             MainScreen.Visibility = System.Windows.Visibility.Collapsed;
@@ -280,7 +314,164 @@ namespace Devktop
         private void ExitUpdateOverlay()
         {
             UpdateOverlay.Visibility = System.Windows.Visibility.Collapsed;
-            RefreshProfiles(); // Твой метод загрузки профилей
+            RefreshProfiles();
+
+            // Запускаем проверку обучения сразу после закрытия заставки обновлений!
+            CheckOnboarding();
+        }
+
+        private void CheckOnboarding()
+        {
+            // Находим путь к папке AppData/Devktop
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string markerFile = System.IO.Path.Combine(appData, "Devktop", "onboarding_done.txt");
+
+            // Если файла-маркера НЕТ, значит пользователь еще не проходил обучение!
+            if (!System.IO.File.Exists(markerFile))
+            {
+                // Покажи свое всплывающее WPF окно или системное сообщение:
+                var result = MessageBox.Show(
+                    "Добро пожаловать в Devktop! Хотите пройти краткое обучение по работе с профилями?",
+                    "Обучение",
+                    System.Windows.Forms.MessageBoxButtons.YesNo,
+                    System.Windows.Forms.MessageBoxIcon.Question
+                );
+
+                if (result == System.Windows.Forms.DialogResult.Yes)
+                {
+                    // Запускаем интерактивный туториал!
+                    _currentTutorialStep = 1;
+                    TutorialOverlay.Visibility = Visibility.Visible;
+                    TutorialText.Text = "Шаг 1: Нажми на зеленую кнопку ➕, чтобы создать профиль!";
+                }
+                else
+                {
+                    // Пользователь нажал "НЕТ" (или "Позже") -> мы НИЧЕГО не записываем в файл.
+                    // Программа просто продолжится, а при следующем запуске снова проверит и спросит!
+                }
+            }
+        }
+
+        public void HideOnboardingClick(object sender, EventArgs e)
+        {
+            TutorialOverlay.Visibility = Visibility.Collapsed;
+        }
+
+        private void ResetOnboardingClick(object sender, RoutedEventArgs e)
+        {
+            string markerFile = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Devktop", "onboarding_done.txt");
+
+            if (System.IO.File.Exists(markerFile))
+            {
+                System.IO.File.Delete(markerFile);
+            }
+            MessageBox.Show("Обучение сброшено. При следующем запуске оно появится снова.");
+        }
+
+        // Этот метод срабатывает, когда юзер жмет кнопку "Далее" на черном экране обучения
+        private void NextTutorialStep_Click(object sender, RoutedEventArgs e)
+        {
+            _currentTutorialStep++; // Увеличиваем шаг на 1
+
+            switch (_currentTutorialStep)
+            {
+                case 1:
+                    TutorialText.Text = "Шаг 1: Нажми на кнопку ➕ в правом верхнем углу, чтобы создать новый профиль.";
+                    break;
+                case 2:
+                    TutorialText.Text = "Шаг 2: Введи прикольное имя и выбери смайлик для профиля.";
+                    break;
+                case 3:
+                    TutorialText.Text = "Шаг 3: Добавь программы для запуска и закрытия, а затем нажми 💾 Сохранить.";
+                    break;
+                default:
+                    // Если шаги закончились (сработал default) — прячем обучение
+                    TutorialOverlay.Visibility = Visibility.Collapsed;
+
+                    // И ТОЛЬКО ТЕПЕРЬ создаем файл-маркер, что обучение пройдено!
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    string markerFile = System.IO.Path.Combine(appData, "Devktop", "onboarding_done.txt");
+                    System.IO.File.WriteAllText(markerFile, "done");
+
+                    MessageBox.Show("Обучение завершено! Можешь повторить его в Настройках.", "Успех");
+                    break;
+            }
+        }
+
+        // 1. СКАЧАТЬ (Экспорт) профили
+        public void OnExportProfilesClick(object sender, RoutedEventArgs e)
+        {
+            // Открываем стандартное окно Windows для сохранения файла
+            Microsoft.Win32.SaveFileDialog dlg = new Microsoft.Win32.SaveFileDialog();
+            dlg.FileName = "DevktopBackup"; // Имя по умолчанию
+            dlg.DefaultExt = ".json";
+            dlg.Filter = "Файлы профилей (.json)|*.json";
+
+            if (dlg.ShowDialog() == true)
+            {
+                // Копируем наш рабочий файл profiles.json туда, куда указал пользователь
+                System.IO.File.Copy(GetProfileFilePath(), dlg.FileName, true);
+                MessageBox.Show("Резервная копия профилей успешно сохранена!", "Экспорт");
+            }
+        }
+
+        // 2. ЗАГРУЗИТЬ (Импорт) профили
+        public void OnImportProfilesClick(object sender, RoutedEventArgs e)
+        {
+            Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog();
+            dlg.Filter = "Файлы профилей (.json)|*.json";
+
+            if (dlg.ShowDialog() == true)
+            {
+                // Копируем выбранный файл с флешки с заменой нашего рабочего profiles.json
+                System.IO.File.Copy(dlg.FileName, GetProfileFilePath(), true);
+
+                RefreshProfiles(); // Обновляем списки на экране
+                MessageBox.Show("Профили успешно загружены!", "Импорт");
+            }
+        }
+
+        // Метод, который включает или выключает автозапуск
+        private void SetAutoStart(bool enableAutoStart)
+        {
+            try
+            {
+                // Идем в системный реестр Windows, в папку автозагрузки
+                Microsoft.Win32.RegistryKey rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey
+                    ("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true);
+
+                string appName = "Devktop";
+                string exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+
+                if (enableAutoStart)
+                {
+                    // Если просят включить — добавляем путь к нашей программе
+                    rk.SetValue(appName, exePath);
+                }
+                else
+                {
+                    // Если просят выключить — удаляем запись
+                    rk.DeleteValue(appName, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка настройки автозапуска: " + ex.Message);
+            }
+        }
+
+        public void OnAutoStartChecked(object sender, RoutedEventArgs e)
+        {
+            Properties.Settings.Default.AutoStartEnabled = true;
+            Properties.Settings.Default.Save(); // Обязательно сохраняем!
+            SetAutoStart(true);
+        }
+
+        public void OnAutoStartUnchecked(object sender, RoutedEventArgs e)
+        {
+            Properties.Settings.Default.AutoStartEnabled = false;
+            Properties.Settings.Default.Save();
+            SetAutoStart(false);
         }
 
         public void RefreshProfiles()
@@ -322,75 +513,69 @@ namespace Devktop
         }
 
         // Рабочий, который принимает любую анкету (activeProfile)
-        private void ExecuteProfile(AppProfile activeProfile)
+        // Обрати внимание: добавлено слово async, чтобы можно было делать умные паузы Task.Delay
+        private async void ExecuteProfile(AppProfile activeProfile)
         {
-            // 1. ЗАПУСК ЦИКЛА
-            // Раньше ты писал: foreach (string appName in closeApps)
-            // Как нужно написать сейчас, чтобы цикл брал список из переданной анкеты activeProfile?
-            // НАПИШИ СВОЙ ЦИКЛ ЗДЕСЬ:
-            // 2. Запускаем цикл: достаем имена по одному
+            // ... закрытие программ оставляем как было (первый твой цикл) ...
             foreach (string appName in activeProfile.AppsToClose)
             {
-                // (Внутри цикла логика с try-catch и proc.Kill() остается абсолютно такой же, 
-                // ты просто скопируешь её из старого метода)
-
-
-                // 3. Просим саму Windows: "Найди мне все процессы с таким именем!"
                 Process[] processes = Process.GetProcessesByName(appName);
-
-                // 4. Запускаем ВТОРОЙ цикл
                 foreach (Process proc in processes)
                 {
-                    try
-                    {
-                        proc.CloseMainWindow(); // Пытаемся закрыть процесс "мягко" (как если бы мы нажали на крестик)
+                    try { proc.CloseMainWindow(); if (!proc.WaitForExit(5000)) proc.Kill(); }
+                    catch { }
+                }
+            }
 
-                        if (!proc.WaitForExit(5000)) // Ждем 5 секунд, чтобы процесс закрылся
-                        {
-                            proc.Kill(); // Если процесс не закрылся, убиваем его "жестко"
-                        }
-                    }
-                    catch (Exception ex)
+            // ОТКРЫТИЕ И ВЫПОЛНЕНИЕ МАКРОСОВ
+            foreach (string itemToOpen in activeProfile.AppsToOpen)
+            {
+                if (File.Exists(itemToOpen) || itemToOpen.StartsWith("http"))
+                {
+                    SmartLaunchApp(itemToOpen);
+
+                    // РУТИНА: Ждем 2.5 секунды, чтобы окно успело появиться
+                    await Task.Delay(2500);
+
+                    // ОБУЧЕНИЕ: Если для этой программы есть записанный макрос — выполняем его физически!
+                    if (activeProfile.Macros != null && activeProfile.Macros.ContainsKey(itemToOpen))
                     {
-                        MessageBox.Show($"Не удалось закрыть {appName}: {ex.Message}");
+                        string macroData = activeProfile.Macros[itemToOpen];
+                        string[] clicks = macroData.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+
+                        foreach (string click in clicks)
+                        {
+                            string[] parts = click.Split(',');
+                            if (parts.Length == 3 && int.TryParse(parts[0], out int x) && int.TryParse(parts[1], out int y) && int.TryParse(parts[2], out int delayMs))
+                            {
+                                await Task.Delay(delayMs); // Ждем записанное время между кликами
+                                SetCursorPos(x, y);        // Перемещаем курсор
+                                mouse_event(MOUSEEVENTF_LEFTDOWN |  MOUSEEVENTF_LEFTUP, x, y, 0, 0); // Кликаем!
+                            }
+                        }
                     }
                 }
             }
 
-            // 2. ЗАПУСК ГЛАВНОЙ ПРОГРАММЫ
-            // Раньше ты писал: string gamePath = @"C:\...";
-            // Теперь путь хранится внутри activeProfile.
-            // Как нужно написать проверку if (File.Exists(...)) и Process.Start(...), используя анкету?
-            // НАПИШИ ЗАПУСК ЗДЕСЬ:
+            try { new System.Media.SoundPlayer(Properties.Resources.success).Play(); } catch { }
+        }
 
-
-            // 5. После того как всё закрыли, запускаем игру
-            // 5. После того как всё закрыли, запускаем игру
-            string gamePath = activeProfile.AppsToOpen.Length > 0 ? activeProfile.AppsToOpen[0] : string.Empty;
-
-            if (File.Exists(gamePath))
-            {
-                // Указываем системе, что нужно использовать встроенную оболочку Windows (UseShellExecute)
-                System.Diagnostics.ProcessStartInfo startInfo = new System.Diagnostics.ProcessStartInfo
-                {
-                    FileName = gamePath,
-                    UseShellExecute = true
-                };
-                System.Diagnostics.Process.Start(startInfo);
-            }
-            else
-            {
-                MessageBox.Show("Бро, путь к игре неверный! Проверь настройки.");
-            }
-
+        // РУТИННЫЙ ХЕЛПЕР ДЛЯ БЕЗОПАСНОГО ЗАПУСКА ЯРЛЫКОВ И ПРОГРАММ
+        private void SmartLaunchApp(string path)
+        {
             try
             {
-                // Программа сама подставит правильный поток байтов
-                new System.Media.SoundPlayer(Properties.Resources.success).Play();
+                ProcessStartInfo psi = new ProcessStartInfo
+                {   
+                    FileName = path,
+                    UseShellExecute = true, // ОБЯЗАТЕЛЬНО для работы ярлыков .lnk
+                    WorkingDirectory = System.IO.Path.GetDirectoryName(path)
+                };
+                Process.Start(psi);
             }
-            catch
+            catch (Exception ex)
             {
-                System.Media.SystemSounds.Asterisk.Play(); // Если что-то пошло не так
+                System.Windows.Forms.MessageBox.Show($"Ошибка запуска файла {path}:\n{ex.Message}");
             }
         }
 
@@ -425,7 +610,7 @@ namespace Devktop
         }
 
         // Обрати внимание на слово async перед void — оно разрешает использовать паузы, не вешая интерфейс
-        public async void ScanRunningProcesses(object sender, RoutedEventArgs e)
+        public async void ScanRunningProcessesToClose(object sender, RoutedEventArgs e)
         {
             // 1. Пытаемся превратить отправителя (sender) в кнопку, которая запустила сканирование
             System.Windows.Controls.Button scanButton = sender as System.Windows.Controls.Button;
@@ -466,45 +651,99 @@ namespace Devktop
             AppsToCloseList.Items.Refresh();
         }
 
-        public async void ScanRunningProcessesToAdd(object sender, RoutedEventArgs e)
+        public class AppConfig
         {
-            // 1. Пытаемся превратить отправителя (sender) в кнопку, которая запустила сканирование
-            System.Windows.Controls.Button scanButton = sender as System.Windows.Controls.Button;
+            public string Name { get; set; }        // "chrome"
+            public string Path { get; set; }        // "C:\...\chrome.exe"
+            public string WindowTitle { get; set; } // "YouTube - Google Chrome"
+            public string Arguments { get; set; }   // Команды, например "--restore-last-session"
+            public string WindowState { get; set; } // "Maximized" или "Normal"
 
-            if (scanButton != null)
+            // Этот метод говорит WPF: "Когда будешь рисовать меня на экране, покажи этот текст"
+            public override string ToString()
             {
-                scanButton.Content = "⏳ Ищу..."; // Меняем текст на кнопке
-                scanButton.IsEnabled = false;      // Выключаем ее, чтобы пользователь не спамил кликами
+                string magicTag = string.IsNullOrEmpty(Arguments) ? "" : " ✨ (Авто-настройка)";
+                return $"{WindowTitle}{magicTag}";
             }
+        }
 
-            // 2. Очищаем старый список
-            AppsToOpenList.Items.Clear();
-
-            // 3. Получаем массив процессов
-            Process[] allProcesses = Process.GetProcesses();
-
-            foreach (Process proc in allProcesses)
+        private List<AppConfig> GetSnapshotOfRunningApps()
+        {
+            List<AppConfig> list = new List<AppConfig>();
+            foreach (Process p in Process.GetProcesses())
             {
-                if (!string.IsNullOrEmpty(proc.MainWindowTitle) && !proc.ProcessName.Equals("Devktop", StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(p.MainWindowTitle))
                 {
-                    // Добавляем процесс в список
-                    AppsToOpenList.Items.Add(proc.ProcessName);
+                    try
+                    {
+                        // Создаем базовый профиль для найденной программы
+                        AppConfig app = new AppConfig
+                        {
+                            Name = p.ProcessName,
+                            Path = p.MainModule.FileName,
+                            WindowTitle = p.MainWindowTitle,
+                            Arguments = "", // Изначально пусто
+                            WindowState = "Normal" // Изначально обычное окно
+                        };
 
-                    // МАГИЯ ЗАДЕРЖКИ: Приостанавливаем этот цикл на 500 миллисекунд.
-                    // За это время WPF успеет красиво отрисовать анимацию выплывания для этого элемента!
-                    await System.Threading.Tasks.Task.Delay(500);
+                        // === МАГИЯ АВТОМАТИЗАЦИИ ===
+                        string lowerName = app.Name.ToLower();
+
+                        // Если это браузер - восстанавлииваем вкладки и открываем на весь экран
+                        if (lowerName == "chrome" || lowerName == "msedge" || lowerName == "brave" || lowerName == "opera")
+                        {
+                            app.Arguments = "--restore-last-session";
+                            app.WindowState = "Maximized";
+                        }
+                        // Если это Visual Studio - просто открываем на весь экран
+                        else if (lowerName == "devenv")
+                        {
+                            app.WindowState = "Maximized";
+                        }
+                        // ============================
+
+                        list.Add(app);
+                    }
+                    catch { }
                 }
             }
+            return list;
+        }
 
-            // 4. Когда всё закончилось — возвращаем кнопку в исходный вид
-            if (scanButton != null)
+        public void OnMakeSnapshotClick(object sender, RoutedEventArgs e)
+        {
+            // 1. Собираем запущенные программы
+            var activeApps = GetSnapshotOfRunningApps();
+
+            // 2. Очищаем список на экране
+            AppsToOpenList.Items.Clear();
+
+            // 3. Добавляем в список СТРОКИ (пути), а не объекты
+            foreach (var app in activeApps)
             {
-                scanButton.Content = "Сканировать";
-                scanButton.IsEnabled = true;
+                if (app != null && !string.IsNullOrEmpty(app.Path))
+                {
+                    AppsToOpenList.Items.Add(app.Path); // Вот тут мы исправили баг!
+                }
             }
+        }
 
-            // Обновляем список на всякий случай
-            AppsToOpenList.Items.Refresh();
+        public void OnMacroClick(object sender, RoutedEventArgs e)
+        {
+            // 1. Определяем, на какую кнопку нажали
+            System.Windows.Controls.Button clickedButton = (System.Windows.Controls.Button)sender;
+
+            // 2. Вытаскиваем путь к приложению
+            if (clickedButton.DataContext is string appPath)
+            {
+                // Прячем главное окно, чтобы оно не мешалось на экране
+                this.Hide();
+
+                // Создаем и открываем наше новое красивое мини-окно (виджет записи)
+                // Передаем внутрь: путь к приложению и ссылку на текущее главное окно (this), чтобы потом вернуться
+                MacroRecordWindow recordWindow = new MacroRecordWindow(appPath, this);
+                recordWindow.Show();
+            }
         }
 
         public void OnRemoveOpenAppClick(object sender, RoutedEventArgs e)
@@ -541,49 +780,6 @@ namespace Devktop
             keybd_event(0x5B, 0, 2, 0); // Отпустили Win
         }
 
-        private void OnSaveProfileClick(object sender, RoutedEventArgs e)
-        {
-            List<string> allItems = new List<string>();
-
-            foreach (var item in AppsToCloseList.Items)
-            {
-                allItems.Add(item.ToString());
-            }
-
-            // 1. Создаем новый профиль из того, что ввел пользователь в поля ввода
-            AppProfile newProfile = new AppProfile
-            {
-                ProfileName = ProfileNameInput.Text,
-                AppsToOpen = AppsToOpenList.Items.Cast<string>().ToArray(),
-                // Сюда пока временно закинем одну программу из поля ввода
-                AppsToClose = allItems.ToArray()
-            };
-
-            // 2. Кладем этот профиль в наш общий "мешок"
-            _profilesList.Add(newProfile);
-
-            // 3. ТВОЯ ЗАДАЧА (Сериализация):
-            // Используя пример выше, преврати НАШ СПИСОК `_profilesList` в JSON-строку 
-            // и запиши её в файл под именем "profiles.json".
-            // НАПИШИ ЭТИ ДВЕ СТРОЧКИ ТУТ:
-            // 3. Превращаем весь наш список _profilesList в текст формата JSON
-            string jsonText = JsonSerializer.Serialize(_profilesList);
-
-            // Сохраняем этот текст в файл profiles.json рядом с нашей программой
-
-            // БЫЛО:
-            // File.WriteAllText("profiles.json", jsonText);
-
-            // СТАЛО:
-            File.WriteAllText(GetProfileFilePath(), jsonText);
-
-            RefreshProfiles(); // И не забудь обновить меню трея, чтобы там тоже появился новый профиль!
-
-            // Прячем экран настройки, возвращаемся на Главную
-            AddProfileScreen.Visibility = Visibility.Collapsed;
-            MainScreen.Visibility = Visibility.Visible;
-        }
-
         public void OnBackToMainClick(object sender, RoutedEventArgs e)
         {
             // Прячем экран настройки, возвращаемся на Главную
@@ -600,8 +796,60 @@ namespace Devktop
 
         public void OnAddProfileClick(object sender, RoutedEventArgs e)
         {
-            MainScreen.Visibility = Visibility.Collapsed; // Скрываем основной экран
-            AddProfileScreen.Visibility = Visibility.Visible; // Показываем экран добавления профиля
+            // --- ЛОГИКА ОБУЧЕНИЯ (Плюсик нажат) ---
+            if (_currentTutorialStep == 1)
+            {
+                _currentTutorialStep = 2;
+                TutorialText.Text = "Шаг 2: Введи имя профиля, выбери смайлик и нажми 💾 Сохранить!";
+            }
+
+            TempMacros.Clear();
+            ProfileNameInput.Text = "";
+            AppsToOpenList.Items.Clear();
+            AppsToCloseList.Items.Clear();
+
+            MainScreen.Visibility = Visibility.Collapsed;
+            AddProfileScreen.Visibility = Visibility.Visible;
+        }
+
+        private void OnSaveProfileClick(object sender, RoutedEventArgs e)
+        {
+            // --- ЛОГИКА ОБУЧЕНИЯ (Профиль сохранен) ---
+            if (_currentTutorialStep == 2)
+            {
+                _currentTutorialStep = 3;
+                TutorialText.Text = "Шаг 3: Отлично! Теперь открой ⚙ Настройки (шестерёнку) на главном экране.";
+            }
+
+            List<string> closeAppsList = new List<string>();
+            foreach (var item in AppsToCloseList.Items) if (item != null) closeAppsList.Add(item.ToString());
+
+            List<string> openAppsList = new List<string>();
+            foreach (var item in AppsToOpenList.Items) if (item != null) openAppsList.Add(item.ToString());
+
+            AppProfile newProfile = new AppProfile
+            {
+                ProfileName = string.IsNullOrWhiteSpace(ProfileNameInput.Text) ? "Без имени" : ProfileNameInput.Text,
+                AppsToOpen = openAppsList.ToArray(),
+                AppsToClose = closeAppsList.ToArray(),
+                Macros = new Dictionary<string, string>(TempMacros)
+            };
+
+            var existingProfile = _profilesList.FirstOrDefault(p => p.ProfileName == newProfile.ProfileName);
+            if (existingProfile != null)
+            {
+                existingProfile.AppsToOpen = newProfile.AppsToOpen;
+                existingProfile.AppsToClose = newProfile.AppsToClose;
+                existingProfile.Macros = newProfile.Macros;
+            }
+            else { _profilesList.Add(newProfile); }
+
+            string jsonText = JsonSerializer.Serialize(_profilesList);
+            File.WriteAllText(GetProfileFilePath(), jsonText);
+            RefreshProfiles();
+
+            AddProfileScreen.Visibility = Visibility.Collapsed;
+            MainScreen.Visibility = Visibility.Visible;
         }
 
         private void OnRunProfileClick(object sender, RoutedEventArgs e)
@@ -630,7 +878,7 @@ namespace Devktop
         public void OnBrowseAppClick(object sender, RoutedEventArgs e)
         {
             Microsoft.Win32.OpenFileDialog dlg = new Microsoft.Win32.OpenFileDialog();
-            dlg.Filter = "Программы|*.exe;*.lnk|Все файлы|*.*";
+            dlg.Filter = "Все файлы|*.*|Программы|*.exe;*.lnk";
 
             if (dlg.ShowDialog() == true)
             {
@@ -780,23 +1028,277 @@ namespace Devktop
             base.OnClosing(e);
         }
 
-        private void SearchBox_TextChanged(object sender, System.Windows.Controls.TextChangedEventArgs e)
-        {
+        private const int MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const int MOUSEEVENTF_LEFTUP = 0x0004;
+    }
 
+    public class AppProfile
+    {
+        public string ProfileName { get; set; }
+        public string[] AppsToOpen { get; set; } = new string[0];
+        public string[] AppsToClose { get; set; } = new string[0];
+        // НОВАЯ СТРОКА: Словарь, где Ключ = путь к программе, а Значение = её макрос (координаты и время)
+        public Dictionary<string, string> Macros { get; set; } = new Dictionary<string, string>();
+    }
+
+    public class MacroRecordWindow : Window
+    {
+        private string _appPath;
+        private MainWindow _mainWindow;
+
+        private System.Windows.Controls.TextBlock _counterText;
+        private System.Windows.Controls.StackPanel _timelinePanel;
+        private System.Windows.Controls.Button _toggleRecordButton;
+
+        private bool _isRecording = true;
+        private List<RecordedClick> _clicksList = new List<RecordedClick>();
+        private IntPtr _lockedHwnd = IntPtr.Zero; // Намертво цепляемся к конкретному ОКНУ
+
+        // Секундомер для записи времени между кликами
+        private Stopwatch _timeBetweenClicks = new Stopwatch();
+
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_LBUTTONDOWN = 0x0201;
+
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+        private LowLevelMouseProc _mouseProc;
+        private IntPtr _hookID = IntPtr.Zero;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        // Добавьте этот импорт в начало файла, рядом с другими using и DllImport
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+
+        public class RecordedClick
+        {
+            public int Number { get; set; }
+            public int X { get; set; }
+            public int Y { get; set; }
+            public int DelayMs { get; set; } // Время, которое прошло перед этим кликом
+        }
+
+        public MacroRecordWindow(string appPath, MainWindow mainWindow)
+        {
+            _appPath = appPath;
+            _mainWindow = mainWindow;
+
+            this.WindowStyle = WindowStyle.None;
+            this.AllowsTransparency = true;
+            this.Background = System.Windows.Media.Brushes.Transparent;
+            this.Topmost = true;
+            this.ShowInTaskbar = false;
+            this.Width = 400;
+            this.Height = 185;
+
+            this.Left = SystemParameters.WorkArea.Width - this.Width - 20;
+            this.Top = (SystemParameters.WorkArea.Height - this.Height) / 2;
+
+            System.Windows.Controls.Border mainCard = new System.Windows.Controls.Border { Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#1E1E1E")), CornerRadius = new CornerRadius(14), Padding = new Thickness(15), BorderBrush = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#FF007ACC")), BorderThickness = new Thickness(2) };
+            System.Windows.Controls.StackPanel mainPanel = new System.Windows.Controls.StackPanel();
+
+            System.Windows.Controls.TextBlock headerText = new System.Windows.Controls.TextBlock { Text = "🔴 РЕКОРДЕР МАКРОСОВ С ЗАДЕРЖКАМИ", Foreground = System.Windows.Media.Brushes.DarkGray, FontWeight = FontWeights.Bold, FontSize = 10, Margin = new Thickness(0, 0, 0, 2) };
+            System.Windows.Controls.TextBlock appText = new System.Windows.Controls.TextBlock { Text = $"Файл: {System.IO.Path.GetFileName(_appPath)}", Foreground = System.Windows.Media.Brushes.White, FontWeight = FontWeights.Bold, FontSize = 12, Margin = new Thickness(0, 0, 0, 4), TextTrimming = TextTrimming.CharacterEllipsis };
+            _counterText = new System.Windows.Controls.TextBlock { Text = "Сделайте первый клик в нужной программе для привязки...", Foreground = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#FF007ACC")), FontWeight = FontWeights.SemiBold, FontSize = 11, Margin = new Thickness(0, 0, 0, 10), TextWrapping = TextWrapping.Wrap };
+
+            System.Windows.Controls.ScrollViewer scrollTimeline = new System.Windows.Controls.ScrollViewer { HorizontalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Auto, VerticalScrollBarVisibility = System.Windows.Controls.ScrollBarVisibility.Disabled, Height = 48, Margin = new Thickness(0, 0, 0, 12) };
+            _timelinePanel = new System.Windows.Controls.StackPanel { Orientation = System.Windows.Controls.Orientation.Horizontal };
+            scrollTimeline.Content = _timelinePanel;
+
+            System.Windows.Controls.Grid buttonsGrid = new System.Windows.Controls.Grid();
+            buttonsGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            buttonsGrid.ColumnDefinitions.Add(new System.Windows.Controls.ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _toggleRecordButton = new System.Windows.Controls.Button { Content = "⏸ Пауза", Height = 28, Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#333333")), Foreground = System.Windows.Media.Brushes.White, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 5, 0), Cursor = System.Windows.Input.Cursors.Hand };
+            _toggleRecordButton.Click += OnToggleRecordClick;
+            System.Windows.Controls.Grid.SetColumn(_toggleRecordButton, 0);
+
+            System.Windows.Controls.Button doneButton = new System.Windows.Controls.Button { Content = "✅ Сохранить", Height = 28, Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#28A745")), Foreground = System.Windows.Media.Brushes.White, FontWeight = FontWeights.Bold, Margin = new Thickness(5, 0, 0, 0), Cursor = System.Windows.Input.Cursors.Hand };
+            doneButton.Click += OnDoneClick;
+            System.Windows.Controls.Grid.SetColumn(doneButton, 1);
+
+            buttonsGrid.Children.Add(_toggleRecordButton);
+            buttonsGrid.Children.Add(doneButton);
+
+            mainPanel.Children.Add(headerText);
+            mainPanel.Children.Add(appText);
+            mainPanel.Children.Add(_counterText);
+            mainPanel.Children.Add(scrollTimeline);
+            mainPanel.Children.Add(buttonsGrid);
+            mainCard.Child = mainPanel;
+            this.Content = mainCard;
+
+            // ПЫТАЕМСЯ ЗАГРУЗИТЬ СТАРЫЙ МАКРОС ИЗ ПАМЯТИ
+            if (_mainWindow.TempMacros.ContainsKey(_appPath))
+            {
+                LoadExistingMacro(_mainWindow.TempMacros[_appPath]);
+            }
+
+            _mouseProc = HookCallback;
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                _hookID = SetHook(_mouseProc);
+            }
+
+            _timeBetweenClicks.Start(); // Запускаем часы
+            UpdateTimelineUI();
+        }
+
+        private void LoadExistingMacro(string macroData)
+        {
+            if (string.IsNullOrEmpty(macroData)) return;
+            string[] clicks = macroData.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            int num = 1;
+            foreach (string click in clicks)
+            {
+                string[] parts = click.Split(',');
+                if (parts.Length == 3)
+                {
+                    _clicksList.Add(new RecordedClick { Number = num++, X = int.Parse(parts[0]), Y = int.Parse(parts[1]), DelayMs = int.Parse(parts[2]) });
+                }
+            }
+            _lockedHwnd = (IntPtr)1; // Имитируем, что мы залочены, раз макрос уже есть
+        }
+
+        private IntPtr SetHook(LowLevelMouseProc proc)
+        {
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                return SetWindowsHookEx(WH_MOUSE_LL, proc, GetModuleHandle(curModule.ModuleName), 0);
+            }
+        }
+
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && wParam == (IntPtr)WM_LBUTTONDOWN && _isRecording)
+            {
+                MSLLHOOKSTRUCT hookStruct = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                IntPtr hwnd = GetForegroundWindow();
+
+                if (hwnd != IntPtr.Zero)
+                {
+                    // Если клик по самой программе Devktop - пропускаем
+                    GetWindowThreadProcessId(hwnd, out uint pid);
+                    if (Process.GetProcessById((int)pid).ProcessName.ToLower() != "devktop")
+                    {
+                        // Лочимся намертво на ОДНО КОНКРЕТНОЕ ОКНО
+                        if (_lockedHwnd == IntPtr.Zero || _lockedHwnd == (IntPtr)1)
+                        {
+                            _lockedHwnd = hwnd;
+                            _timeBetweenClicks.Restart(); // Начинаем отсчет с первого клика
+                        }
+
+                        if (hwnd == _lockedHwnd)
+                        {
+                            int delay = (int)_timeBetweenClicks.ElapsedMilliseconds;
+                            _clicksList.Add(new RecordedClick { Number = _clicksList.Count + 1, X = hookStruct.pt.X, Y = hookStruct.pt.Y, DelayMs = delay });
+                            _timeBetweenClicks.Restart(); // Сброс таймера для следующего клика
+
+                            Dispatcher.Invoke(() => UpdateTimelineUI());
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(_hookID, nCode, wParam, lParam);
+        }
+
+        private void UpdateTimelineUI()
+        {
+            if (_lockedHwnd == IntPtr.Zero) _counterText.Text = "Сделайте клик в нужном окне для привязки...";
+            else _counterText.Text = $"Записано: {_clicksList.Count} кликов (С таймингами)";
+
+            _timelinePanel.Children.Clear();
+            foreach (var click in _clicksList)
+            {
+                System.Windows.Controls.Button clickItem = new System.Windows.Controls.Button { Width = 65, Height = 34, Margin = new Thickness(0, 0, 6, 0), Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#2D2D30")), BorderBrush = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#FF007ACC")), Foreground = System.Windows.Media.Brushes.White, Cursor = System.Windows.Input.Cursors.Hand };
+                System.Windows.Controls.StackPanel btnContent = new System.Windows.Controls.StackPanel();
+                btnContent.Children.Add(new System.Windows.Controls.TextBlock { Text = $"🖱 #{click.Number}", FontSize = 10, FontWeight = FontWeights.Bold, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
+                btnContent.Children.Add(new System.Windows.Controls.TextBlock { Text = $"🕒 {click.DelayMs}ms", FontSize = 8, Foreground = System.Windows.Media.Brushes.Orange, HorizontalAlignment = System.Windows.HorizontalAlignment.Center });
+                clickItem.Content = btnContent;
+                clickItem.DataContext = click.Number;
+                clickItem.Click += OnTimelineItemClick;
+                _timelinePanel.Children.Add(clickItem);
+            }
+        }
+
+        private void OnTimelineItemClick(object sender, RoutedEventArgs e)
+        {
+            System.Windows.Controls.Button btn = (System.Windows.Controls.Button)sender;
+            int target = (int)btn.DataContext;
+            if (target - 1 < _clicksList.Count)
+            {
+                _clicksList.RemoveRange(target - 1, _clicksList.Count - (target - 1));
+                UpdateTimelineUI();
+                _timeBetweenClicks.Restart(); // Обнуляем таймер после среза
+            }
+        }
+
+        private void OnToggleRecordClick(object sender, RoutedEventArgs e)
+        {
+            _isRecording = !_isRecording;
+            _toggleRecordButton.Content = _isRecording ? "⏸ Пауза" : "▶ Продолжить";
+            _toggleRecordButton.Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(_isRecording ? "#333333" : "#D8A300"));
+            if (_isRecording) _timeBetweenClicks.Restart();
+        }
+
+        private void OnDoneClick(object sender, RoutedEventArgs e)
+        {
+            _isRecording = false; // Отключаем защиту OnClosing
+
+            List<string> clickCommands = new List<string>();
+            foreach (var c in _clicksList) clickCommands.Add($"{c.X},{c.Y},{c.DelayMs}"); // Формат: X,Y,Время
+
+            // СОХРАНЯЕМ МАКРОС ВО ВРЕМЕННУЮ ПАМЯТЬ ГЛАВНОГО ОКНА!
+            _mainWindow.TempMacros[_appPath] = string.Join(";", clickCommands);
+
+            this.Close();
+        }
+
+        // РУТИНА: ЗАЩИТА ОТ СЛУЧАЙНОГО ЗАКРЫТИЯ (КРЕСТИКОМ ИЛИ ВНЕЗАПНО)
+        protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+        {
+            if (_isRecording && _clicksList.Count > 0)
+            {
+                var res = System.Windows.Forms.MessageBox.Show("Запись не была сохранена (Вы не нажали 'Сохранить'). Уверены, что хотите закрыть окно и потерять данные?", "Внимание", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Warning);
+                if (res == System.Windows.Forms.DialogResult.No)
+                {
+                    e.Cancel = true;
+                    return;
+                }
+            }
+
+            if (_hookID != IntPtr.Zero) UnhookWindowsHookEx(_hookID);
+            _mainWindow.Show();
+            base.OnClosing(e);
         }
     }
 
-    // НАШ НОВЫЙ ЧЕРТЕЖ ПРОФИЛЯ
-    public class AppProfile
+    public class AppInfo
     {
-        // 1. Имя профиля (например: "Режим Rust" или "Работа")
-        public string ProfileName { get; set; }
-
-        // 2. Сюда нужно добавить переменную, которая будет хранить ПУТЬ к главной программе (например: "C:\Steam\steam.exe").
-        // Какой тип данных для этого нужен? Напиши эту строчку сам.
-        public string[] AppsToOpen { get; set; } = new string[0];
-        // 3. Сюда нужно добавить массив (список) программ, которые нужно ЗАКРЫТЬ. 
-        // Вспомни, какой тип данных был у твоего "гардероба" (closeApps) в методе PlayMode. Напиши эту строчку сам.
-        public string[] AppsToClose { get; set; } = new string[0];
+        public string Name { get; set; }
+        public string Path { get; set; }
+        public string WindowTitle { get; set; }
     }
 }

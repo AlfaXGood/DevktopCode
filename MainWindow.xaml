@@ -95,21 +95,15 @@
                              Margin="0,15,0,0"/>
         </StackPanel>
 
-        <StackPanel x:Name="SettingsScreen" Visibility="Collapsed" Margin="15">
-            <Button Content="⬅️ Назад" Background="#333" Foreground="White" Margin="5,5,5,10" VerticalAlignment="Center" FontWeight="Bold" HorizontalAlignment="Left" Click="OnBackToMainClick"/>
-            <ComboBox Name="SelectVersion" Width="200" Height="25" Margin="0,0,0,10">
-            </ComboBox>
-        </StackPanel>
-
         <StackPanel x:Name="AddProfileScreen" Visibility="Collapsed" Margin="15">
 
             <StackPanel Orientation="Horizontal" Margin="5,5,5,10" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <Button Content="⬅️" Width="20" Height="20" Background="#333" Foreground="White" Margin="5,5,5,10" VerticalAlignment="Center" FontWeight="Bold" HorizontalAlignment="Left" Click="OnBackToProfilesClick"/>
+                <Button Content="⬅️ Назад" Background="#333" Foreground="White" Margin="5,5,5,10" VerticalAlignment="Center" FontWeight="Bold" HorizontalAlignment="Left" Click="OnBackToProfilesClick"/>
                 <Button Background="LightGreen" Margin="5,5,5,10" Click="OnSaveProfileClick" VerticalAlignment="Center" FontWeight="Bold" HorizontalAlignment="Right">
-                    <emoji:TextBlock Text="💾"/>
+                    <emoji:TextBlock Text="💾 Сохранить"/>
                 </Button>
                 <Button Background="LightBlue" Margin="5,5,5,10" Click="OnRunProfileClick" FontWeight="Bold" VerticalAlignment="Center" HorizontalAlignment="Right">
-                    <emoji:TextBlock Text="🚀"/>
+                    <emoji:TextBlock Text="🚀 Запустить"/>
                 </Button>
             </StackPanel>
 
@@ -146,8 +140,8 @@
                 <Button Margin="10,0,10,0" Click="OnBrowseAppClick" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
                     <emoji:TextBlock Text="➕ Добавить вручную"/>
                 </Button>
-                <Button Margin="10,0,10,0" Click="ScanRunningProcessesToAdd" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
-                    <emoji:TextBlock Text="🔍 Сканировать систему"/>
+                <Button Margin="10,0,10,0" Click="OnMakeSnapshotClick" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
+                    <emoji:TextBlock Text="📸 Сделать слепок"/>
                 </Button>
             </StackPanel>
 
@@ -192,13 +186,18 @@
 
                     <ListBox.ItemTemplate>
                         <DataTemplate>
-                            <Grid Margin="2">
+                            <Grid Margin="2" Width="280">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Text="{Binding}" VerticalAlignment="Center" FontWeight="Bold" FontSize="12"/>
-                                <Button Grid.Column="1" Content="❌" Width="35" Height="20" Background="LightCoral" Click="OnRemoveOpenAppClick"/>
+
+                                <TextBlock Text="{Binding}" VerticalAlignment="Center" FontWeight="Bold" FontSize="12" TextTrimming="CharacterEllipsis"/>
+
+                                <Button Grid.Column="1" Content="..." ToolTip="Настроить параметры запуска" Width="25" Height="20" Background="#FFD9B3" Margin="0,0,5,0" Click="OnMacroClick" Cursor="Hand"/>
+
+                                <Button Grid.Column="2" Content="❌" Width="35" Height="20" Background="LightCoral" Click="OnRemoveOpenAppClick" Cursor="Hand"/>
                             </Grid>
                         </DataTemplate>
                     </ListBox.ItemTemplate>
@@ -217,7 +216,7 @@
                 <Button Margin="10,0,10,0" Click="OnAddAppClick" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
                     <emoji:TextBlock Text="➕ Добавить вручную"/>
                 </Button>
-                <Button Margin="10,0,10,0" Click="ScanRunningProcesses" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
+                <Button Margin="10,0,10,0" Click="ScanRunningProcessesToClose" VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="Bold">
                     <emoji:TextBlock Text="🔍 Сканировать систему"/>
                 </Button>
             </StackPanel>
@@ -269,6 +268,124 @@
                 </ListBox.ItemTemplate>
             </ListBox>
         </StackPanel>
+
+        <StackPanel x:Name="SettingsScreen" Visibility="Collapsed" Margin="15">
+
+            <Grid Margin="0,0,0,20">
+                <Button Content="⬅️ Назад" Background="#2D2D30" Foreground="White" Width="75" Height="28" VerticalAlignment="Center" FontWeight="Bold" HorizontalAlignment="Left" Click="OnBackToMainClick">
+                    <Button.Resources>
+                        <Style TargetType="Button">
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="Button">
+                                        <Border Background="{TemplateBinding Background}" CornerRadius="6">
+                                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Border>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </Button.Resources>
+                </Button>
+                <TextBlock Text="⚙️ Настройки" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="20" Foreground="#333"/>
+            </Grid>
+
+            <Border Background="#0D000000" CornerRadius="8" Padding="12" Margin="0,0,0,12">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Запуск при старте Windows" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="14"/>
+                    <TextBlock Grid.Column="1" Text=" ℹ️" VerticalAlignment="Center" FontSize="14" Cursor="Help" ToolTipService.InitialShowDelay="100">
+                        <TextBlock.ToolTip>
+                            <ToolTip MaxWidth="250">
+                                <TextBlock Text="Devktop будет автоматически запускаться при включении ПК." TextWrapping="Wrap"/>
+                            </ToolTip>
+                        </TextBlock.ToolTip>
+            </TextBlock>
+                    <CheckBox x:Name="AutoStartCheckBox" Grid.Column="2" VerticalAlignment="Center" Margin="12,0,0,0" Checked="OnAutoStartChecked" Unchecked="OnAutoStartUnchecked"/>
+                </Grid>
+            </Border>
+
+            <Border Background="#0D000000" CornerRadius="8" Padding="12" Margin="0,0,0,12">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Версия для загрузки (GitHub)" TextWrapping="Wrap" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="14"/>
+                    <ComboBox Name="SelectVersion" Width="120" Height="25" Grid.Column="1" Padding="4,0"/>
+                </Grid>
+            </Border>
+
+            <Border Background="#0D000000" CornerRadius="8" Padding="12" Margin="0,0,0,15">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Файл с профилями" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="16" Grid.ColumnSpan="2" Margin="0,5,0,70"/>
+                    <Button Content="📤 Экспорт" Height="28" Margin="0,0,4,0" Background="#007ACC" Foreground="White" Click="OnExportProfilesClick" BorderThickness="0">
+                        <Button.Resources>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}" CornerRadius="5">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Resources>
+                    </Button>
+                    <Button Grid.Column="1" Content="📥 Импорт" Height="28" Margin="4,0,0,0" Background="#28A745" Foreground="White" Click="OnImportProfilesClick" BorderThickness="0">
+                        <Button.Resources>
+                            <Style TargetType="Button">
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}" CornerRadius="5">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Resources>
+                    </Button>
+                </Grid>
+            </Border>
+
+            <Button Content="🔄 Пройти обучение ещё раз" Background="#F0AD4E" Foreground="White" Height="30" FontWeight="Bold" BorderThickness="0" Click="ResetOnboardingClick">
+                <Button.Resources>
+                    <Style TargetType="Button">
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="Button">
+                                    <Border Background="{TemplateBinding Background}" CornerRadius="6">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Button.Resources>
+            </Button>
+
+        </StackPanel>
+
+        <Grid x:Name="TutorialOverlay" Background="#D9000000" Visibility="Collapsed" Panel.ZIndex="100" IsHitTestVisible="False">
+            <Border Background="#222222" BorderBrush="#FFD700" BorderThickness="2" CornerRadius="10" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,40" Padding="15,10">
+                <StackPanel Orientation="Vertical">
+                    <TextBlock x:Name="TutorialText" Text="Начало обучения" FontSize="16" FontWeight="Bold" Foreground="#FFD700" TextAlignment="Center"/>
+                    <TextBlock Text="(Программа интерактивно реагирует на твои действия)" FontSize="11" Foreground="#A0A0A0" TextAlignment="Center" Margin="0,3,0,0"/>
+                </StackPanel>
+            </Border>
+        </Grid>
 
         <Grid x:Name="UpdateOverlay" Background="#F0181818" Visibility="Visible">
             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Width="300">

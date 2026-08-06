@@ -10,7 +10,15 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media; // Обязательно! Для цветов и кистей в WPF
-using MessageBox = System.Windows.Forms.MessageBox; // Чтобы не путать окна сообщений
+using Brushes = System.Windows.Media.Brushes;
+using Button = System.Windows.Controls.Button;
+using Clipboard = System.Windows.Forms.Clipboard;
+using Color = System.Windows.Media.Color;
+using ColorConverter = System.Windows.Media.ColorConverter;
+using Control = System.Windows.Controls.Control;
+using KeyEventArgs = System.Windows.Input.KeyEventArgs;
+using MessageBox = System.Windows.Forms.MessageBox;
+using Panel = System.Windows.Controls.Panel; // Чтобы не путать окна сообщений
 
 namespace Devktop
 {
@@ -19,7 +27,40 @@ namespace Devktop
     /// </summary>
     public partial class MainWindow : Window
     {
+        // === WIN32 API & GLOBAL HOOK CONSTANTS ===
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private static IntPtr _keyboardHookID = IntPtr.Zero;
+        private static LowLevelKeyboardProc _keyboardProc = KeyboardHookCallback;
+        private static MainWindow _instance; // Ссылка на окно для вызова смены языка из статического хука
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, uint dwExtraInfo);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetCursorPos(int X, int Y);
+
         private List<AppProfile> _profilesList = new List<AppProfile>();
+        // ... дальнейшие поля
 
         public Dictionary<string, string> TempMacros = new Dictionary<string, string>();
 
@@ -29,22 +70,567 @@ namespace Devktop
         private const string GitHubUser = "AlfaXGood";
         private const string GitHubRepo = "Devktop";
 
-        // Внутрь класса MainWindow:
-        [DllImport("user32.dll")]
-        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, uint dwExtraInfo);
-
-        // Добавленный метод
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
-
-        [DllImport("user32.dll")]
-        private static extern bool SetCursorPos(int X, int Y);
-
         private int _currentTutorialStep = 0; // Счетчик шагов обучения
+
+        private KeyboardOverlayWindow _hudWindow = null;
+
+        private bool _isSidebarOpen = false;
+
+        // Универсальное хранилище для произвольного количества зажатых клавиш
+        private HashSet<System.Windows.Input.Key> _currentCustomHotkey = new HashSet<System.Windows.Input.Key>
+        {
+            System.Windows.Input.Key.LeftShift,
+            System.Windows.Input.Key.S
+        };
+        private bool _isListeningForNewHotkey = false;
+
+        // Импорты Win32 API для смены языка активного окна
+        private const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
+        private const uint INPUTLANGCHANGE_FORWARD = 0x0002;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        // Двунаправленные словари для мгновенного перевода раскладок
+        private static readonly Dictionary<char, char> EnToRu = new Dictionary<char, char>();
+        private static readonly Dictionary<char, char> RuToEn = new Dictionary<char, char>();
+
+        static MainWindow()
+        {
+            string en = @"`1234567890-=qwertyuiop[]\asdfghjkl;'zxcvbnm,./~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:""ZXCVBNM<>?";
+            string ru = @"ё1234567890-=йцукенгшщзхъ\фывапролджэячсмитьбю.Ё!""№;%:?*()_+ЙЦУКЕНГШЩЗХЪ/ФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,";
+
+            for (int i = 0; i < Math.Min(en.Length, ru.Length); i++)
+            {
+                if (!EnToRu.ContainsKey(en[i])) EnToRu[en[i]] = ru[i];
+                if (!RuToEn.ContainsKey(ru[i])) RuToEn[ru[i]] = en[i];
+            }
+        }
+
+        // --- НАВИГАЦИЯ МЕЖДУ ЭКРАНАМИ ---
+
+        // 1. Обновляем метод HideAllScreens - добавляем скрытие ProfilesScreen
+        private void HideAllScreens()
+        {
+            MainScreen.Visibility = Visibility.Collapsed;
+
+            // Обязательно прячем профили, иначе они будут накладываться на другие экраны
+            if (ProfilesScreen != null) ProfilesScreen.Visibility = Visibility.Collapsed;
+            if (HudScreen != null) HudScreen.Visibility = Visibility.Collapsed;
+            if (LanguageSwitcherScreen != null) LanguageSwitcherScreen.Visibility = Visibility.Collapsed;
+            if (AddProfileScreen != null) AddProfileScreen.Visibility = Visibility.Collapsed;
+            if (SettingsScreen != null) SettingsScreen.Visibility = Visibility.Collapsed;
+        }
+
+        // 2. Обновляем навигацию HUD
+        private void NavigateToHud(object sender, RoutedEventArgs e)
+        {
+            HideAllScreens();
+            MainScreen.Visibility = Visibility.Visible; // Возвращаем родительский контейнер с шапкой
+            HudScreen.Visibility = Visibility.Visible;  // Показываем сам контент HUD
+            ToggleSidebar(false);
+
+            if (_hudWindow != null && _hudWindow.IsLoaded)
+            {
+                HudOpacitySlider.ValueChanged -= OnHudOpacityValueChanged;
+                HudOpacitySlider.Value = _hudWindow.CurrentConfig.Opacity;
+                HudOpacitySlider.ValueChanged += OnHudOpacityValueChanged;
+            }
+        }
+
+        // 3. Обновляем навигацию языкового контроллера
+        private void NavigateToLangSwitcher(object sender, RoutedEventArgs e)
+        {
+            HideAllScreens();
+            MainScreen.Visibility = Visibility.Visible; // Возвращаем родительский контейнер с шапкой
+            LanguageSwitcherScreen.Visibility = Visibility.Visible; // Показываем контент контроллера
+            ToggleSidebar(false);
+        }
+
+        // 4. NavigateToProfiles остаётся почти без изменений, просто убедись, что он выглядит так:
+        private void NavigateToProfiles(object sender, RoutedEventArgs e)
+        {
+            HideAllScreens();
+            MainScreen.Visibility = Visibility.Visible;
+            ProfilesScreen.Visibility = Visibility.Visible;
+            ToggleSidebar(false);
+        }
+
+        public void OnBackToMainClick(object sender, RoutedEventArgs e)
+        {
+            HideAllScreens();
+            MainScreen.Visibility = Visibility.Visible;
+            ProfilesScreen.Visibility = Visibility.Visible;
+        }
+
+        private void OnToggleHudInsideScreenClick(object sender, RoutedEventArgs e)
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string hudStateFile = System.IO.Path.Combine(appData, "Devktop", "hud_state.txt");
+
+            if (_hudWindow == null || !_hudWindow.IsLoaded)
+            {
+                _hudWindow = new KeyboardOverlayWindow();
+                _hudWindow.Show();
+                ToggleHudBtn.Content = "Выключить HUD";
+
+                // Синхронизация ползунка при старте
+                HudOpacitySlider.ValueChanged -= OnHudOpacityValueChanged;
+                HudOpacitySlider.Value = _hudWindow.CurrentConfig.Opacity;
+                HudOpacitySlider.ValueChanged += OnHudOpacityValueChanged;
+
+                ShowVisualHint("⌨️ Игровой HUD клавиатуры успешно включен!");
+                try { System.IO.File.WriteAllText(hudStateFile, "ON"); } catch { }
+            }
+            else
+            {
+                _hudWindow.Close();
+                _hudWindow = null;
+                ToggleHudBtn.Content = "Включить HUD";
+
+                // Сбрасываем кнопку изменения размера, если окно закрыли
+                EditHudBtn.Content = "🛠 Изменить размер и позицию";
+                EditHudBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#3C4043"));
+
+                ShowVisualHint("❌ Игровой HUD клавиатуры отключен.");
+                try { System.IO.File.WriteAllText(hudStateFile, "OFF"); } catch { }
+            }
+        }
+
+        private void OnEditHudClick(object sender, RoutedEventArgs e)
+        {
+            if (_hudWindow == null || !_hudWindow.IsLoaded)
+            {
+                System.Windows.Forms.MessageBox.Show("Сначала включите HUD!", "Внимание", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (!_hudWindow.IsEditMode)
+            {
+                _hudWindow.ToggleEditMode(true);
+                EditHudBtn.Content = "✅ Сохранить позицию и размер";
+                EditHudBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#28A745"));
+                ShowVisualHint("🛠 Режим редактирования: перетащите окно мышью или потяните за правый нижний угол.");
+            }
+            else
+            {
+                _hudWindow.ToggleEditMode(false);
+                EditHudBtn.Content = "🛠 Изменить размер и позицию";
+                EditHudBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#3C4043"));
+                ShowVisualHint("💾 Настройки позиции и размера HUD сохранены!");
+            }
+        }
+
+        private void OnChangeHudColorClick(object sender, RoutedEventArgs e)
+        {
+            string color = (sender as System.Windows.Controls.Button)?.Tag?.ToString();
+
+            if (_hudWindow != null && _hudWindow.IsLoaded)
+            {
+                _hudWindow.ApplyTheme(color);
+            }
+            else
+            {
+                // Если HUD выключен, сохраняем настройку "в стол", чтобы применилась при запуске
+                try
+                {
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    string configFile = System.IO.Path.Combine(appData, "Devktop", "hud_config.json");
+                    KeyboardOverlayWindow.HudConfig cfg = new KeyboardOverlayWindow.HudConfig();
+                    if (System.IO.File.Exists(configFile))
+                        cfg = System.Text.Json.JsonSerializer.Deserialize<KeyboardOverlayWindow.HudConfig>(System.IO.File.ReadAllText(configFile));
+
+                    cfg.ThemeColor = color;
+                    System.IO.File.WriteAllText(configFile, System.Text.Json.JsonSerializer.Serialize(cfg));
+                }
+                catch { }
+            }
+
+            string colorName = color switch
+            {
+                "Red" => "красная",
+                "Green" => "зеленая",
+                "Purple" => "фиолетовая",
+                "None" => "без фона (полностью прозрачная)",
+                _ => "синяя"
+            };
+            ShowVisualHint($"🎨 Применена тема: {colorName}. Настройки сохранены.");
+        }
+
+        private void OnHudOpacityValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_hudWindow != null && _hudWindow.IsLoaded)
+            {
+                _hudWindow.UpdateOpacity(e.NewValue);
+            }
+            else
+            {
+                try
+                {
+                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                    string configFile = System.IO.Path.Combine(appData, "Devktop", "hud_config.json");
+                    KeyboardOverlayWindow.HudConfig cfg = new KeyboardOverlayWindow.HudConfig();
+                    if (System.IO.File.Exists(configFile))
+                        cfg = System.Text.Json.JsonSerializer.Deserialize<KeyboardOverlayWindow.HudConfig>(System.IO.File.ReadAllText(configFile));
+
+                    cfg.Opacity = e.NewValue;
+                    System.IO.File.WriteAllText(configFile, System.Text.Json.JsonSerializer.Serialize(cfg));
+                }
+                catch { }
+            }
+        }
+
+        // Этот метод должен вызываться при событии PreviewKeyDown всего окна!
+        // Убедись, что в конструкторе MainWindow написано: this.PreviewKeyDown += Window_PreviewKeyDown;
+        private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            System.Windows.Input.Key pressedKey = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
+
+            // Игнорируем пустые или системно-паразитные коды
+            if (pressedKey == System.Windows.Input.Key.None ||
+                pressedKey == System.Windows.Input.Key.ImeProcessed)
+                return;
+
+            if (_isListeningForNewHotkey)
+            {
+                e.Handled = true;
+
+                // Добавляем клавишу в набор (сколько угодно штук)
+                _currentCustomHotkey.Add(pressedKey);
+                UpdateHotkeyBadgesUI(_currentCustomHotkey);
+
+                HotkeyStatusHint.Text = $"Записано клавиш: {_currentCustomHotkey.Count}. Отпустите клавиши или подождите...";
+            }
+            else
+            {
+                // РЕАЛЬНЫЙ РЕЖИМ РАБОТЫ ХОТКЕЯ:
+                // Проверяем, зажаты ли ВСЕ клавиши из нашего набора одновременно
+                bool allMatch = _currentCustomHotkey.Count > 0 && _currentCustomHotkey.All(k => System.Windows.Input.Keyboard.IsKeyDown(k));
+
+                if (allMatch)
+                {
+                    e.Handled = true;
+                    TriggerLanguageSwitchAction();
+                }
+            }
+        }
+
+        // Отслеживаем отпускание клавиш в режиме настройки, чтобы зафиксировать комбинацию
+        private void Window_PreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (_isListeningForNewHotkey && _currentCustomHotkey.Count > 0)
+            {
+                // Если пользователь перестал удерживать клавиши — завершаем настройку
+                _isListeningForNewHotkey = false;
+                ChangeHotkeyBtn.Content = "Изменить сочетание";
+                HotkeyStatusHint.Text = "Многоклавишное сочетание успешно сохранено!";
+                ShowVisualHint($"✅ Новый хотей из {_currentCustomHotkey.Count} клавиш успешно активирован!");
+            }
+        }
+
+        private void UpdateHotkeyBadgesUI(HashSet<System.Windows.Input.Key> keys)
+        {
+            if (HotkeyBadgeContainer == null) return;
+            HotkeyBadgeContainer.Children.Clear();
+
+            int index = 0;
+            foreach (var key in keys)
+            {
+                if (index > 0)
+                {
+                    // Добавляем красивый плюс между клавишами
+                    TextBlock plusText = new TextBlock
+                    {
+                        Text = "+",
+                        Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#8AB4F8")),
+                        FontSize = 16,
+                        FontWeight = FontWeights.Bold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(8, 0, 8, 0)
+                    };
+                    HotkeyBadgeContainer.Children.Add(plusText);
+                }
+
+                // Создаем красивый бэйдж для каждой клавиши
+                Border badge = new Border
+                {
+                    Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2A2B2E")),
+                    BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#444746")),
+                    BorderThickness = new Thickness(1, 1, 1, 3),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(12, 8, 12, 8)
+                };
+
+                TextBlock keyText = new TextBlock
+                {
+                    Text = key.ToString(),
+                    Foreground = Brushes.White,
+                    FontWeight = FontWeights.Bold,
+                    FontSize = 13
+                };
+
+                badge.Child = keyText;
+                HotkeyBadgeContainer.Children.Add(badge);
+                index++;
+            }
+        }
+
+        private void OnChangeHotkeyClick(object sender, RoutedEventArgs e)
+        {
+            _isListeningForNewHotkey = true;
+            _currentCustomHotkey.Clear(); // Очищаем старые перед вводом новых (хоть 10 штук)
+            HotkeyBadgeContainer.Children.Clear();
+
+            ChangeHotkeyBtn.Content = "⏳ Зажимайте клавиши...";
+            HotkeyStatusHint.Visibility = Visibility.Visible;
+            HotkeyStatusHint.Text = "Зажмите нужную комбинацию клавиш на клавиатуре...";
+
+            this.Focus();
+        }
+
+        // Логика автоматического переключения языка и транслитерации выделенного текста
+        private async void TriggerLanguageSwitchAction()
+        {
+            try
+            {
+                IntPtr activeWindow = GetForegroundWindow();
+
+                // 1. Отправляем запрос на смену языка активному окну
+                PostMessage(activeWindow, WM_INPUTLANGCHANGEREQUEST, (IntPtr)INPUTLANGCHANGE_FORWARD, IntPtr.Zero);
+
+                // Отжимаем модификаторы, чтобы Ctrl/Shift из хоткея не мешали копированию
+                keybd_event(0x11, 0, 2, 0); // Ctrl Up
+                keybd_event(0x10, 0, 2, 0); // Shift Up
+                keybd_event(0x12, 0, 2, 0); // Alt Up
+
+                await Task.Delay(50);
+
+                // 2. Симулируем Ctrl + C для копирования текста
+                keybd_event(0x11, 0, 0, 0); // Ctrl Down
+                keybd_event(0x43, 0, 0, 0); // C Down
+                keybd_event(0x43, 0, 2, 0); // C Up
+                keybd_event(0x11, 0, 2, 0); // Ctrl Up
+
+                await Task.Delay(100);
+
+                if (System.Windows.Forms.Clipboard.ContainsText())
+                {
+                    string selectedText = System.Windows.Forms.Clipboard.GetText();
+
+                    if (!string.IsNullOrWhiteSpace(selectedText))
+                    {
+                        // 3. Конвертируем раскладку
+                        string convertedText = ConvertLayoutText(selectedText);
+                        System.Windows.Forms.Clipboard.SetText(convertedText);
+
+                        // 4. Симулируем Ctrl + V для вставки
+                        keybd_event(0x11, 0, 0, 0); // Ctrl Down
+                        keybd_event(0x56, 0, 0, 0); // V Down
+                        keybd_event(0x56, 0, 2, 0); // V Up
+                        keybd_event(0x11, 0, 2, 0); // Ctrl Up
+                    }
+                }
+
+                ShowVisualHint("🌐 Раскладка переключена и текст исправлен!");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("Ошибка смены языка: " + ex.Message);
+            }
+        }
+
+        private string ConvertLayoutText(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return input;
+
+            // Определяем, каких символов больше (RU или EN)
+            int ruCount = input.Count(c => RuToEn.ContainsKey(c) && !char.IsAsciiDigit(c));
+            int enCount = input.Count(c => EnToRu.ContainsKey(c) && !char.IsAsciiDigit(c));
+
+            bool toRussian = enCount >= ruCount;
+            var sb = new System.Text.StringBuilder(input.Length);
+
+            foreach (char c in input)
+            {
+                if (toRussian && EnToRu.TryGetValue(c, out char ruChar))
+                    sb.Append(ruChar);
+                else if (!toRussian && RuToEn.TryGetValue(c, out char enChar))
+                    sb.Append(enChar);
+                else
+                    sb.Append(c);
+            }
+
+            return sb.ToString();
+        }
+
+        // 1. Установка глобального хука
+        private void SetKeyboardHook()
+        {
+            using (Process curProcess = Process.GetCurrentProcess())
+            using (ProcessModule curModule = curProcess.MainModule)
+            {
+                _keyboardHookID = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, GetModuleHandle(curModule.ModuleName), 0);
+            }
+        }
+
+        // 2. Коллбэк (вызывается ОС при КАЖДОМ нажатии клавиши в системе)
+        // Множество для глобального отслеживания зажатых виртуальных клавиш (VK) в Windows
+        private static readonly HashSet<int> _pressedVkKeys = new HashSet<int>();
+
+        // 1. Обновленный глобальный хук клавиатуры
+        private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int vkCode = Marshal.ReadInt32(lParam);
+                int wmMessage = wParam.ToInt32();
+
+                // Если клавиша нажата (WM_KEYDOWN или WM_SYSKEYDOWN)
+                if (wmMessage == WM_KEYDOWN || wmMessage == WM_SYSKEYDOWN)
+                {
+                    _pressedVkKeys.Add(vkCode);
+
+                    // Проверяем, совпадает ли текущий набор зажатых клавиш с пользовательским хоткеем
+                    if (_instance != null && _instance._currentCustomHotkey.Count > 0 && !_instance._isListeningForNewHotkey)
+                    {
+                        bool allKeysPressed = true;
+                        foreach (var key in _instance._currentCustomHotkey)
+                        {
+                            int targetVk = KeyInterop.VirtualKeyFromKey(key);
+                            if (!_pressedVkKeys.Contains(targetVk))
+                            {
+                                allKeysPressed = false;
+                                break;
+                            }
+                        }
+
+                        // Если все клавиши комбинации зажаты одновременно
+                        if (allKeysPressed)
+                        {
+                            _instance.Dispatcher.InvokeAsync(() =>
+                            {
+                                _instance.TriggerLanguageSwitchAction();
+                            });
+                        }
+                    }
+                }
+                // Если клавиша отпущена (WM_KEYUP или WM_SYSKEYUP)
+                else if (wmMessage == 0x0101 || wmMessage == 0x0105)
+                {
+                    _pressedVkKeys.Remove(vkCode);
+                }
+            }
+            return CallNextHookEx(_keyboardHookID, nCode, wParam, lParam);
+        }
+
+        // 3. Снятие хука при закрытии приложения (чтобы не забивать оперативную память ОС)
+        protected override void OnClosed(EventArgs e)
+        {
+            if (_keyboardHookID != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_keyboardHookID);
+            }
+            _notifyIcon?.Dispose();
+            base.OnClosed(e);
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern short VkKeyScanEx(char ch, IntPtr dkl);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int ToUnicodeEx(uint wVirtKey, uint wScanCode, byte[] lpKeyState, [Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder pwszBuff, int cchBuff, uint wFlags, IntPtr dkl);
+
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKeyEx(uint uCode, uint uMapType, IntPtr dkl);
+
+        [DllImport("user32.dll")]
+        private static extern int GetKeyboardLayoutList(int nBuff, [Out] IntPtr[] lpList);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetKeyboardLayout(uint idThread);
+
+        // Словарь для мгновенной конвертации раскладки клавиатуры (RU <-> EN)
+        // Двунаправленная карта раскладок (RU <-> EN)
+        private const string EnChars = @"`1234567890-=qwertyuiop[]\asdfghjkl;'zxcvbnm,./~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:""ZXCVBNM<>?";
+        private const string RuChars = @"ё1234567890-=йцукенгшщзхъ\фывапролджэячсмитьбю.Ё!""№;%:?*()_+ЙЦУКЕНГШЩЗХЪ/ФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,";
+
+        // Множество для отслеживания зажатых виртуальных клавиш (VK) через хук
+        private static readonly HashSet<int> _currentlyPressedVkKeys = new HashSet<int>();
+        // Универсальная конвертация выделенного текста в текущую включенную раскладку
+        private string FixLayout(string input)
+        {
+            if (string.IsNullOrEmpty(input)) return input;
+
+            // 1. Получаем все установленные раскладки в система
+            int count = GetKeyboardLayoutList(0, null);
+            if (count <= 0) return input;
+            IntPtr[] installedLayouts = new IntPtr[count];
+            GetKeyboardLayoutList(count, installedLayouts);
+
+            // 2. Получаем текущую АКТИВНУЮ раскладку, в которую нужно перевести текст
+            IntPtr activeWindow = GetForegroundWindow();
+            uint threadId = GetWindowThreadProcessId(activeWindow, out _);
+            IntPtr targetLayout = GetKeyboardLayout(threadId);
+            if (targetLayout == IntPtr.Zero) targetLayout = GetKeyboardLayout(0);
+
+            System.Text.StringBuilder result = new System.Text.StringBuilder(input.Length);
+
+            foreach (char c in input)
+            {
+                result.Append(ConvertSingleChar(c, targetLayout, installedLayouts));
+            }
+
+            return result.ToString();
+        }
+
+        private char ConvertSingleChar(char ch, IntPtr targetLayout, IntPtr[] installedLayouts)
+        {
+            if (char.IsWhiteSpace(ch) || char.IsControl(ch)) return ch;
+
+            foreach (var hkl in installedLayouts)
+            {
+                short vkState = VkKeyScanEx(ch, hkl);
+                byte vk = (byte)(vkState & 0xFF);
+                byte shift = (byte)((vkState >> 8) & 0xFF);
+
+                if (vk != 0xFF && vk != 0) // Символ найден в этой раскладке
+                {
+                    byte[] keyState = new byte[256];
+                    if ((shift & 1) != 0) keyState[0x10] = 0x80; // Shift
+                    if ((shift & 2) != 0) keyState[0x11] = 0x80; // Ctrl
+                    if ((shift & 4) != 0) keyState[0x12] = 0x80; // Alt
+
+                    uint scanCode = MapVirtualKeyEx(vk, 0, hkl);
+                    var sb = new System.Text.StringBuilder(5);
+                    int res = ToUnicodeEx(vk, scanCode, keyState, sb, sb.Capacity, 0, targetLayout);
+
+                    if (res > 0 && sb.Length > 0)
+                    {
+                        return sb[0];
+                    }
+                }
+            }
+            return ch;
+        }
 
         public MainWindow()
         {
             InitializeComponent();
+            _instance = this; // Сохраняем экземпляр
+
+            SetKeyboardHook(); // Включаем системный перехват клавиш во всей Windows
+
+            this.PreviewKeyDown += Window_PreviewKeyDown;
+            this.PreviewKeyUp += Window_PreviewKeyUp;
+
+            // ... остальной твой код конструктора ...
+            UpdateHotkeyBadgesUI(_currentCustomHotkey); // Инициализируем отрисовку дефолтных бэйджей при старте
 
             // Автоматически берем версию проекта и пишем её в текст снизу
             var currentVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
@@ -90,8 +676,125 @@ namespace Devktop
             // 5. Привязываем готовое меню к нашей иконке в трее!
             _notifyIcon.ContextMenuStrip = trayMenu;
 
+            // Восстанавливаем состояние HUD (включен или выключен с прошлого раза)
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string hudStateFile = System.IO.Path.Combine(appData, "Devktop", "hud_state.txt");
+            if (System.IO.File.Exists(hudStateFile) && System.IO.File.ReadAllText(hudStateFile) == "ON")
+            {
+                _hudWindow = new KeyboardOverlayWindow();
+                _hudWindow.Show();
+                ToggleHudBtn.Content = "Выключить HUD";
+            }
+
             // Запускаем красивую проверку обновлений
             CheckForUpdatesAsync(currentVersion);
+        }
+
+        // Модифицированный клик по гамбургеру: теперь плавно выдвигает меню
+        private void OnHamburgerMenuClick(object sender, RoutedEventArgs e)
+        {
+            SidebarMenu.Visibility = Visibility.Visible;
+            ToggleSidebar(true);
+        }
+
+        // Плавная анимация выдвижения меню
+        private void ToggleSidebar(bool open)
+        {
+            _isSidebarOpen = open;
+            double targetX = open ? 0 : -260;
+            double targetOpacity = open ? 1 : 0;
+
+            if (open)
+            {
+                SidebarMenu.Visibility = Visibility.Visible;
+                SidebarOverlay.Visibility = Visibility.Visible;
+            }
+
+            var menuAnim = new System.Windows.Media.Animation.DoubleAnimation
+            {
+                To = targetX,
+                Duration = TimeSpan.FromSeconds(0.22),
+                EasingFunction = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut }
+            };
+
+            var overlayAnim = new System.Windows.Media.Animation.DoubleAnimation
+            {
+                To = targetOpacity,
+                Duration = TimeSpan.FromSeconds(0.22)
+            };
+
+            if (!open)
+            {
+                menuAnim.Completed += (s, e) =>
+                {
+                    if (!_isSidebarOpen)
+                    {
+                        SidebarMenu.Visibility = Visibility.Collapsed;
+                        SidebarOverlay.Visibility = Visibility.Collapsed;
+                    }
+                };
+            }
+
+            SidebarTranslate.BeginAnimation(TranslateTransform.XProperty, menuAnim);
+            SidebarOverlay.BeginAnimation(OpacityProperty, overlayAnim);
+        }
+
+        private void OnSidebarHudClick(object sender, RoutedEventArgs e)
+        {
+            ToggleSidebar(false);
+            MainScreen.Visibility = Visibility.Collapsed;
+            AddProfileScreen.Visibility = Visibility.Collapsed;
+            SettingsScreen.Visibility = Visibility.Collapsed;
+            LanguageSwitcherScreen.Visibility = Visibility.Collapsed;
+
+            HudScreen.Visibility = Visibility.Visible; // Открываем вкладку HUD
+            ShowVisualHint("⌨️ Открыта вкладка управления HUD клавиатуры.");
+        }
+
+        private void OnSidebarKeyReplaceClick(object sender, RoutedEventArgs e)
+        {
+            ToggleSidebar(false);
+            MainScreen.Visibility = Visibility.Collapsed;
+            AddProfileScreen.Visibility = Visibility.Collapsed;
+            SettingsScreen.Visibility = Visibility.Collapsed;
+            HudScreen.Visibility = Visibility.Collapsed;
+
+            LanguageSwitcherScreen.Visibility = Visibility.Visible; // Открываем вкладку Исправления текста
+            ShowVisualHint("🔄 Открыта вкладка исправления раскладки текста.");
+        }
+
+        private void OnSidebarOverlayMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            ToggleSidebar(false);
+        }
+
+        // Система красивых интерактивных визуальных подсказок
+        public async void ShowVisualHint(string message)
+        {
+            VisualHintText.Text = message;
+            VisualHintCard.Visibility = Visibility.Visible;
+
+            // Анимация плавного появления (Fade In)
+            var fadeIn = new System.Windows.Media.Animation.DoubleAnimation(0, 1, TimeSpan.FromSeconds(0.25));
+            VisualHintCard.BeginAnimation(OpacityProperty, fadeIn);
+
+            // Подсказка висит на экране 4 секунды
+            await Task.Delay(4000);
+
+            // Анимация затухания (Fade Out)
+            var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromSeconds(0.25));
+            fadeOut.Completed += (s, e) => { VisualHintCard.Visibility = Visibility.Collapsed; };
+            VisualHintCard.BeginAnimation(OpacityProperty, fadeOut);
+        }
+
+        private void OnSidebarProfilesClick(object sender, RoutedEventArgs e)
+        {
+            ToggleSidebar(false);
+            MainScreen.Visibility = Visibility.Visible;
+            AddProfileScreen.Visibility = Visibility.Collapsed;
+            SettingsScreen.Visibility = Visibility.Collapsed;
+
+            ShowVisualHint("📂 Открыт список профилей запуска. Нажмите ▶ для активации нужного!");
         }
 
         private string GetProfileFilePath()
@@ -152,7 +855,7 @@ namespace Devktop
                     if (latestVersion > currentVersion)
                     {
                         var result = MessageBox.Show($"Найдена новая версия v{latestVersion}! Сейчас она будет скачана и установлена. \nТекущая версия: v{currentVersion}\n\nХотите продолжить?", "Обновление", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question);
-                        if(result == System.Windows.Forms.DialogResult.No)
+                        if (result == System.Windows.Forms.DialogResult.No)
                         {
                             ExitUpdateOverlay();
                             return;
@@ -231,10 +934,11 @@ namespace Devktop
         public void OnSettingsClick(object sender, RoutedEventArgs e)
         {
             // --- ЛОГИКА ОБУЧЕНИЯ (Настройки открыты - ФИНАЛ) ---
-            if (_currentTutorialStep == 3)
+            if (_currentTutorialStep == 5 || _currentTutorialStep == 4) // Добавил 4 на случай, если пользователь решит пропустить запуск
             {
+                SettingsButton.Background = Brushes.Transparent; // Возвращаем шестерёнке прозрачность
                 _currentTutorialStep = 0;
-                TutorialOverlay.Visibility = Visibility.Collapsed; // Прячем темный экран
+                TutorialOverlay.Visibility = Visibility.Collapsed; // Закрываем оверлей обучения
 
                 try
                 {
@@ -247,16 +951,21 @@ namespace Devktop
             }
 
             AutoStartCheckBox.IsChecked = Properties.Settings.Default.AutoStartEnabled;
-            SettingsScreen.Visibility = System.Windows.Visibility.Visible;
-            AddProfileScreen.Visibility = System.Windows.Visibility.Collapsed;
-            MainScreen.Visibility = System.Windows.Visibility.Collapsed;
+
+            // Показать экран настроек и скрыть остальные
+            MainScreen.Visibility = Visibility.Collapsed;
+            AddProfileScreen.Visibility = Visibility.Collapsed;
+            SettingsScreen.Visibility = Visibility.Visible;
+            HudScreen.Visibility = Visibility.Collapsed;
+            LanguageSwitcherScreen.Visibility = Visibility.Collapsed;
+            SidebarMenu.Visibility = Visibility.Collapsed;
+            SidebarOverlay.Visibility = Visibility.Collapsed;
 
             CheckAllVersions(System.Reflection.Assembly.GetExecutingAssembly().GetName().Version);
         }
 
         public async void CheckAllVersions(Version currentVersion)
         {
-            // Обязательно очищаем список перед загрузкой, чтобы версии не дублировались
             SelectVersion.Items.Clear();
 
             try
@@ -265,7 +974,6 @@ namespace Devktop
                 {
                     client.DefaultRequestHeaders.Add("User-Agent", "Devktop-Updater");
 
-                    // Убрали слово /latest в конце, теперь получаем ВЕСЬ список
                     string url = $"https://api.github.com/repos/{GitHubUser}/{GitHubRepo}/releases";
                     var response = await client.GetAsync(url);
 
@@ -276,21 +984,28 @@ namespace Devktop
                     }
 
                     string json = await response.Content.ReadAsStringAsync();
+                    string currentVerStr = currentVersion?.ToString(3);
 
-                    // Безопасно читаем весь JSON массив с помощью встроенного инструмента
                     using (var doc = System.Text.Json.JsonDocument.Parse(json))
                     {
-                        bool isFirst = true; // Флаг для самой верхней (последней) версии
+                        bool isFirst = true;
 
                         foreach (var release in doc.RootElement.EnumerateArray())
                         {
-                            // Ищем название тега в каждом релизе
                             if (release.TryGetProperty("tag_name", out var tagProperty))
                             {
                                 string tag = tagProperty.GetString().Replace("v", "");
 
-                                // Если это первый элемент в списке — он самый новый
-                                string displayText = isFirst ? $"v{tag} (Рекомендуется)" : $"v{tag}";
+                                // Собираем красивые маркеры без лишней суматохи
+                                List<string> markers = new List<string>();
+                                if (isFirst) markers.Add("Рекомендуется");
+                                if (tag == currentVerStr) markers.Add("Текущая");
+
+                                string displayText = $"v{tag}";
+                                if (markers.Count > 0)
+                                {
+                                    displayText += $" ({string.Join(", ", markers)})";
+                                }
 
                                 SelectVersion.Items.Add(displayText);
                                 isFirst = false;
@@ -298,7 +1013,6 @@ namespace Devktop
                         }
                     }
 
-                    // Если нашли хоть одну версию, автоматически выбираем самую первую
                     if (SelectVersion.Items.Count > 0)
                     {
                         SelectVersion.SelectedIndex = 0;
@@ -309,6 +1023,112 @@ namespace Devktop
             {
                 System.Diagnostics.Debug.WriteLine("Ошибка загрузки версий: " + ex.Message);
             }
+        }
+
+        public async void OnInstallVersionClick(object sender, RoutedEventArgs e)
+        {
+            if (SelectVersion.SelectedItem == null) return;
+
+            string selectedText = SelectVersion.SelectedItem.ToString();
+            // Достаем чистую версию (например, из "v1.0.0 (Текущая)" вытащит "1.0.0")
+            string targetTag = selectedText.Split(' ')[0].Replace("v", "");
+
+            UpdateOverlay.Visibility = Visibility.Visible;
+            UpdateProgress.Visibility = Visibility.Visible;
+            UpdateStatusTxt.Text = $"Подготовка к установке v{targetTag}...";
+
+            string currentExePath = System.Diagnostics.Process.GetCurrentProcess().MainModule.FileName;
+            string newExePath = currentExePath + ".new";
+
+            try
+            {
+                using (var client = new System.Net.Http.HttpClient())
+                {
+                    client.DefaultRequestHeaders.Add("User-Agent", "Devktop-Updater");
+
+                    string url = $"https://api.github.com/repos/{GitHubUser}/{GitHubRepo}/releases";
+                    var response = await client.GetAsync(url);
+                    if (!response.IsSuccessStatusCode) { ExitUpdateOverlay(); return; }
+
+                    string json = await response.Content.ReadAsStringAsync();
+                    using (var doc = System.Text.Json.JsonDocument.Parse(json))
+                    {
+                        string downloadUrl = null;
+                        foreach (var release in doc.RootElement.EnumerateArray())
+                        {
+                            if (release.TryGetProperty("tag_name", out var tagProperty) &&
+                                tagProperty.GetString().Replace("v", "") == targetTag)
+                            {
+                                if (release.TryGetProperty("assets", out var assetsProperty) && assetsProperty.GetArrayLength() > 0)
+                                {
+                                    var firstAsset = assetsProperty.EnumerateArray().First();
+                                    if (firstAsset.TryGetProperty("browser_download_url", out var downloadUrlProperty))
+                                    {
+                                        downloadUrl = downloadUrlProperty.GetString();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(downloadUrl))
+                        {
+                            System.Windows.Forms.MessageBox.Show("Не удалось найти файл для скачивания этой версии.", "Ошибка");
+                            ExitUpdateOverlay();
+                            return;
+                        }
+
+                        using (var downloadResponse = await client.GetAsync(downloadUrl, System.Net.Http.HttpCompletionOption.ResponseHeadersRead))
+                        {
+                            var totalBytes = downloadResponse.Content.Headers.ContentLength ?? -1;
+                            using (var downloadStream = await downloadResponse.Content.ReadAsStreamAsync())
+                            using (var fileStream = new System.IO.FileStream(newExePath, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                            {
+                                var buffer = new byte[8192];
+                                long totalReadBytes = 0;
+                                int readBytes;
+
+                                while ((readBytes = await downloadStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                                {
+                                    await fileStream.WriteAsync(buffer, 0, readBytes);
+                                    totalReadBytes += readBytes;
+
+                                    if (totalBytes != -1)
+                                    {
+                                        int percentage = (int)((totalReadBytes * 100) / totalBytes);
+                                        UpdateProgress.Value = percentage;
+                                        UpdateStatusTxt.Text = $"Скачивание версии v{targetTag}: {percentage}%";
+                                    }
+                                }
+                            }
+                        }
+
+                        if (System.IO.File.Exists(newExePath))
+                        {
+                            UpdateStatusTxt.Text = "Готово! Перезапуск на выбранную версию...";
+                            await Task.Delay(1000);
+
+                            string cmdCommands = $"/c timeout /t 1 && del \"{currentExePath}\" && ren \"{newExePath}\" \"{System.IO.Path.GetFileName(currentExePath)}\" && start \"\" \"{currentExePath}\"";
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = "cmd.exe",
+                                Arguments = cmdCommands,
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            });
+
+                            System.Windows.Application.Current.Shutdown();
+                            return;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (System.IO.File.Exists(newExePath)) System.IO.File.Delete(newExePath);
+                System.Windows.Forms.MessageBox.Show("Ошибка при смене версии: " + ex.Message, "Ошибка");
+            }
+            ExitUpdateOverlay();
         }
 
         private void ExitUpdateOverlay()
@@ -342,7 +1162,9 @@ namespace Devktop
                     // Запускаем интерактивный туториал!
                     _currentTutorialStep = 1;
                     TutorialOverlay.Visibility = Visibility.Visible;
-                    TutorialText.Text = "Шаг 1: Нажми на зеленую кнопку ➕, чтобы создать профиль!";
+                    TutorialText.Text = "Шаг 1: Нажми на кнопку ➕, чтобы создать профиль!";
+                    // Чтобы подсветить кнопку (сделать её выше всех):
+                    AddProfileButton.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0));
                 }
                 else
                 {
@@ -368,49 +1190,24 @@ namespace Devktop
             MessageBox.Show("Обучение сброшено. При следующем запуске оно появится снова.");
         }
 
-        // Этот метод срабатывает, когда юзер жмет кнопку "Далее" на черном экране обучения
-        private void NextTutorialStep_Click(object sender, RoutedEventArgs e)
-        {
-            _currentTutorialStep++; // Увеличиваем шаг на 1
-
-            switch (_currentTutorialStep)
-            {
-                case 1:
-                    TutorialText.Text = "Шаг 1: Нажми на кнопку ➕ в правом верхнем углу, чтобы создать новый профиль.";
-                    break;
-                case 2:
-                    TutorialText.Text = "Шаг 2: Введи прикольное имя и выбери смайлик для профиля.";
-                    break;
-                case 3:
-                    TutorialText.Text = "Шаг 3: Добавь программы для запуска и закрытия, а затем нажми 💾 Сохранить.";
-                    break;
-                default:
-                    // Если шаги закончились (сработал default) — прячем обучение
-                    TutorialOverlay.Visibility = Visibility.Collapsed;
-
-                    // И ТОЛЬКО ТЕПЕРЬ создаем файл-маркер, что обучение пройдено!
-                    string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                    string markerFile = System.IO.Path.Combine(appData, "Devktop", "onboarding_done.txt");
-                    System.IO.File.WriteAllText(markerFile, "done");
-
-                    MessageBox.Show("Обучение завершено! Можешь повторить его в Настройках.", "Успех");
-                    break;
-            }
-        }
-
         // 1. СКАЧАТЬ (Экспорт) профили
         public void OnExportProfilesClick(object sender, RoutedEventArgs e)
         {
-            // Открываем стандартное окно Windows для сохранения файла
+            string filePath = GetProfileFilePath();
+            if (!File.Exists(filePath))
+            {
+                MessageBox.Show("Файл профилей еще не создан. Сохраните хотя бы один профиль!", "Внимание");
+                return;
+            }
+
             Microsoft.Win32.SaveFileDialog dlg = new Microsoft.Win32.SaveFileDialog();
-            dlg.FileName = "DevktopBackup"; // Имя по умолчанию
+            dlg.FileName = "DevktopBackup";
             dlg.DefaultExt = ".json";
             dlg.Filter = "Файлы профилей (.json)|*.json";
 
             if (dlg.ShowDialog() == true)
             {
-                // Копируем наш рабочий файл profiles.json туда, куда указал пользователь
-                System.IO.File.Copy(GetProfileFilePath(), dlg.FileName, true);
+                System.IO.File.Copy(filePath, dlg.FileName, true);
                 MessageBox.Show("Резервная копия профилей успешно сохранена!", "Экспорт");
             }
         }
@@ -474,24 +1271,91 @@ namespace Devktop
             SetAutoStart(false);
         }
 
-        public void RefreshProfiles()
-        {
-            // БЫЛО:
-            // if (File.Exists("profiles.json"))
-            // string savedText = File.ReadAllText("profiles.json");
+        // ==========================================
+        // 1. УМНАЯ СМЕНА ТЕМЫ БЕЗ ПЕРЕЗАПИСИ XAML
+        // ==========================================
+        private bool _isDarkTheme = true;
 
-            // СТАЛО:
-            if (File.Exists(GetProfileFilePath()))
+        public void OnToggleThemeClick(object sender, RoutedEventArgs e)
+        {
+            _isDarkTheme = !_isDarkTheme;
+            ApplyThemeColors(this, _isDarkTheme);
+        }
+
+        private void ApplyThemeColors(DependencyObject parent, bool isDark)
+        {
+            if (parent == null) return;
+
+            if (parent is Window win)
             {
-                string savedText = File.ReadAllText(GetProfileFilePath());
-                _profilesList = JsonSerializer.Deserialize<List<AppProfile>>(savedText);
+                win.Background = GetSolidBrush(isDark ? "#131314" : "#F3F4F6");
+                win.Foreground = GetSolidBrush(isDark ? "#E3E3E3" : "#1F2937");
+            }
+            // ДОБАВЛЕНО: Теперь ловим Grid и StackPanel, чтобы не было заминок с фоном!
+            else if (parent is Panel panel && panel.Background is SolidColorBrush pBrush)
+            {
+                string hex = pBrush.Color.ToString().ToUpper();
+                if (hex == "#FF1E1F22" || hex == "#FFFFFFFF") panel.Background = GetSolidBrush(isDark ? "#1E1F22" : "#FFFFFF");
+                if (hex == "#FF282A2D" || hex == "#FFE5E7EB") panel.Background = GetSolidBrush(isDark ? "#282A2D" : "#E5E7EB");
+            }
+            else if (parent is Border border && border.Background is SolidColorBrush bBrush)
+            {
+                string hex = bBrush.Color.ToString().ToUpper();
+                if (hex == "#FF1E1F22" || hex == "#FFFFFFFF") border.Background = GetSolidBrush(isDark ? "#1E1F22" : "#FFFFFF");
+                if (hex == "#FF282A2D" || hex == "#FFE5E7EB") border.Background = GetSolidBrush(isDark ? "#282A2D" : "#E5E7EB");
+            }
+            else if (parent is Control control)
+            {
+                if (control.Background is SolidColorBrush cBrush)
+                {
+                    string hex = cBrush.Color.ToString().ToUpper();
+                    if (hex == "#FF1E1F22" || hex == "#FFFFFFFF") control.Background = GetSolidBrush(isDark ? "#1E1F22" : "#FFFFFF");
+                    if (hex == "#FF282A2D" || hex == "#FFE5E7EB") control.Background = GetSolidBrush(isDark ? "#282A2D" : "#E5E7EB");
+                }
+                if (control.Foreground is SolidColorBrush fBrush)
+                {
+                    string hex = fBrush.Color.ToString().ToUpper();
+                    if (hex == "#FFE3E3E3" || hex == "#FF1F2937") control.Foreground = GetSolidBrush(isDark ? "#E3E3E3" : "#1F2937");
+                }
+            }
+            else if (parent is TextBlock textBlock && textBlock.Foreground is SolidColorBrush tBrush)
+            {
+                string hex = tBrush.Color.ToString().ToUpper();
+                if (hex == "#FFE3E3E3" || hex == "#FF1F2937") textBlock.Foreground = GetSolidBrush(isDark ? "#E3E3E3" : "#1F2937");
+                if (hex == "#FFA8C7FA" || hex == "#FF2563EB") textBlock.Foreground = GetSolidBrush(isDark ? "#A8C7FA" : "#2563EB");
+                if (hex == "#FFA0A0A0" || hex == "#FF4B5563") textBlock.Foreground = GetSolidBrush(isDark ? "#A0A0A0" : "#4B5563");
             }
 
-            // 1. Обновляем список в окне программы
-            // Вместо создания списка имен, просто отдаем весь список профилей
+            // Рекурсивно перекрашиваем все вложенные элементы
+            foreach (object child in LogicalTreeHelper.GetChildren(parent))
+            {
+                if (child is DependencyObject depChild) ApplyThemeColors(depChild, isDark);
+            }
+        }
+
+        private SolidColorBrush GetSolidBrush(string hex)
+        {
+            return new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+        }
+
+        public void RefreshProfiles()
+        {
+            if (File.Exists(GetProfileFilePath()))
+            {
+                try
+                {
+                    string savedText = File.ReadAllText(GetProfileFilePath());
+                    _profilesList = JsonSerializer.Deserialize<List<AppProfile>>(savedText) ?? new List<AppProfile>();
+                }
+                catch
+                {
+                    _profilesList = new List<AppProfile>();
+                }
+            }
+
+            ProfilesList.ItemsSource = null;
             ProfilesList.ItemsSource = _profilesList;
 
-            // 2. СОБИРАЕМ МЕНЮ ТРЕЯ ЗАНОВО!
             System.Windows.Forms.ContextMenuStrip trayMenu = new System.Windows.Forms.ContextMenuStrip();
 
             foreach (AppProfile profile in _profilesList)
@@ -505,7 +1369,7 @@ namespace Devktop
             }
 
             trayMenu.Items.Add("Выход", System.Drawing.SystemIcons.Error.ToBitmap(), OnExitClicked);
-            // Привязываем новое меню к иконке
+
             if (_notifyIcon != null)
             {
                 _notifyIcon.ContextMenuStrip = trayMenu;
@@ -550,7 +1414,7 @@ namespace Devktop
                             {
                                 await Task.Delay(delayMs); // Ждем записанное время между кликами
                                 SetCursorPos(x, y);        // Перемещаем курсор
-                                mouse_event(MOUSEEVENTF_LEFTDOWN |  MOUSEEVENTF_LEFTUP, x, y, 0, 0); // Кликаем!
+                                mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, x, y, 0, 0); // Кликаем!
                             }
                         }
                     }
@@ -566,7 +1430,7 @@ namespace Devktop
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
-                {   
+                {
                     FileName = path,
                     UseShellExecute = true, // ОБЯЗАТЕЛЬНО для работы ярлыков .lnk
                     WorkingDirectory = System.IO.Path.GetDirectoryName(path)
@@ -730,17 +1594,11 @@ namespace Devktop
 
         public void OnMacroClick(object sender, RoutedEventArgs e)
         {
-            // 1. Определяем, на какую кнопку нажали
             System.Windows.Controls.Button clickedButton = (System.Windows.Controls.Button)sender;
 
-            // 2. Вытаскиваем путь к приложению
             if (clickedButton.DataContext is string appPath)
             {
-                // Прячем главное окно, чтобы оно не мешалось на экране
                 this.Hide();
-
-                // Создаем и открываем наше новое красивое мини-окно (виджет записи)
-                // Передаем внутрь: путь к приложению и ссылку на текущее главное окно (this), чтобы потом вернуться
                 MacroRecordWindow recordWindow = new MacroRecordWindow(appPath, this);
                 recordWindow.Show();
             }
@@ -770,7 +1628,20 @@ namespace Devktop
 
         private void OnOpenEmojiPickerClick(object sender, RoutedEventArgs e)
         {
-            // 1. Сначала возвращаем фокус на поле ввода имени, чтобы смайлик прыгнул туда
+            // --- ЛОГИКА ОБУЧЕНИЯ (Шаг 2 завершен) ---
+            if (_currentTutorialStep == 2)
+            {
+                EmojiButton.Background = new SolidColorBrush(Color.FromRgb(224, 224, 224)); // Возвращаем смайлику стандартный серый
+
+                _currentTutorialStep = 3;
+                TutorialText.Text = "Шаг 3: Введите имя профиля и нажмите кнопку 💾 Сохранить!";
+
+                // Слегка подсвечиваем поле ввода и ярко выделяем кнопку Сохранить
+                ProfileNameInput.Background = new SolidColorBrush(Color.FromArgb(50, 255, 215, 0));
+                SaveProfileButton.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0));
+            }
+
+            // 1. Сначала возвращаем фокус на поле ввода имени...
             ProfileNameInput.Focus();
 
             // 2. Симулируем нажатие Win + . (период)
@@ -778,13 +1649,6 @@ namespace Devktop
             keybd_event(0xBE, 0, 0, 0); // Нажали точку (.)
             keybd_event(0xBE, 0, 2, 0); // Отпустили точку
             keybd_event(0x5B, 0, 2, 0); // Отпустили Win
-        }
-
-        public void OnBackToMainClick(object sender, RoutedEventArgs e)
-        {
-            // Прячем экран настройки, возвращаемся на Главную
-            SettingsScreen.Visibility = Visibility.Collapsed;
-            MainScreen.Visibility = Visibility.Visible;
         }
 
         public void OnBackToProfilesClick(object sender, RoutedEventArgs e)
@@ -796,11 +1660,15 @@ namespace Devktop
 
         public void OnAddProfileClick(object sender, RoutedEventArgs e)
         {
-            // --- ЛОГИКА ОБУЧЕНИЯ (Плюсик нажат) ---
+            // --- ЛОГИКА ОБУЧЕНИЯ (Шаг 1 завершен) ---
             if (_currentTutorialStep == 1)
             {
+                // Возвращаем исходный цвет кнопке Плюсик
+                AddProfileButton.Background = new SolidColorBrush(Color.FromRgb(51, 65, 85));
+
                 _currentTutorialStep = 2;
-                TutorialText.Text = "Шаг 2: Введи имя профиля, выбери смайлик и нажми 💾 Сохранить!";
+                TutorialText.Text = "Шаг 2: Выберите смайлик для профиля, нажав на кнопку 😀!";
+                EmojiButton.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0)); // Подсвечиваем смайлик золотым
             }
 
             TempMacros.Clear();
@@ -814,11 +1682,14 @@ namespace Devktop
 
         private void OnSaveProfileClick(object sender, RoutedEventArgs e)
         {
-            // --- ЛОГИКА ОБУЧЕНИЯ (Профиль сохранен) ---
-            if (_currentTutorialStep == 2)
+            // --- ЛОГИКА ОБУЧЕНИЯ (Шаг 3 завершен) ---
+            if (_currentTutorialStep == 3)
             {
-                _currentTutorialStep = 3;
-                TutorialText.Text = "Шаг 3: Отлично! Теперь открой ⚙ Настройки (шестерёнку) на главном экране.";
+                ProfileNameInput.Background = Brushes.Transparent; // Убираем подсветку с инпута
+                SaveProfileButton.Background = Brushes.LightGreen; // Возвращаем кнопке исходный зеленый цвет
+
+                _currentTutorialStep = 4;
+                TutorialText.Text = "Шаг 4: Профиль создан! Теперь протестируем его — нажмите ▶ Запустить на созданном профиле.";
             }
 
             List<string> closeAppsList = new List<string>();
@@ -889,8 +1760,15 @@ namespace Devktop
 
         public void OnRunProfileFromList(object sender, RoutedEventArgs e)
         {
+            // --- ЛОГИКА ОБУЧЕНИЯ (Шаг 4 завершен) ---
+            if (_currentTutorialStep == 4)
+            {
+                _currentTutorialStep = 5;
+                TutorialText.Text = "Шаг 5: Отлично! Профиль сработал. Последний шаг — откройте ⚙ Настройки для завершения.";
+                SettingsButton.Background = new SolidColorBrush(Color.FromRgb(255, 215, 0)); // Подсвечиваем шестерёнку
+            }
+
             // 1. Говорим системе: "Эй, я точно знаю, что sender - это кнопка (Button)!"
-            // Превращаем object в Button:
             System.Windows.Controls.Button clickedButton = (System.Windows.Controls.Button)sender;
 
             // 2. Достаем из "рюкзака" кнопки (DataContext) нашу анкету и говорим, что это AppProfile
@@ -913,10 +1791,7 @@ namespace Devktop
             }
             else if (sender is System.Windows.Controls.MenuItem mi)
             {
-                // сначала попробуем CommandParameter, затем DataContext
                 selectedProfile = mi.CommandParameter as AppProfile ?? mi.DataContext as AppProfile;
-
-                // если ContextMenu отделено — поставка может быть у PlacementTarget
                 if (selectedProfile == null && mi.Parent is System.Windows.Controls.ContextMenu cm &&
                     cm.PlacementTarget is System.Windows.FrameworkElement fe)
                 {
@@ -926,10 +1801,19 @@ namespace Devktop
 
             if (selectedProfile == null) return;
 
+            // Сохраняем макросы во временный словарь, чтобы не потерять их при сохранении
+            TempMacros = selectedProfile.Macros != null
+                ? new Dictionary<string, string>(selectedProfile.Macros)
+                : new Dictionary<string, string>();
+
             ProfileNameInput.Text = selectedProfile.ProfileName;
             AppsToOpenList.Items.Clear();
             foreach (string app in selectedProfile.AppsToOpen ?? Array.Empty<string>())
                 AppsToOpenList.Items.Add(app);
+
+            AppsToCloseList.Items.Clear();
+            foreach (string app in selectedProfile.AppsToClose ?? Array.Empty<string>())
+                AppsToCloseList.Items.Add(app);
 
             MainScreen.Visibility = Visibility.Collapsed;
             AddProfileScreen.Visibility = Visibility.Visible;
@@ -969,8 +1853,7 @@ namespace Devktop
 
         private void OpenMenuClick(object sender, RoutedEventArgs e)
         {
-            // Исправлено: получаем контекстное меню из свойства ContextMenu кнопки
-            if (sender is System.Windows.Controls.Button btn && btn.ContextMenu != null)
+            if (sender is Button btn && btn.ContextMenu != null)
             {
                 btn.ContextMenu.PlacementTarget = btn;
                 btn.ContextMenu.IsOpen = true;
@@ -1063,6 +1946,7 @@ namespace Devktop
         public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
         private LowLevelMouseProc _mouseProc;
         private IntPtr _hookID = IntPtr.Zero;
+        private uint targetProcessId;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
@@ -1080,6 +1964,10 @@ namespace Devktop
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point Point);
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out Point lpPoint);
+        [StructLayout(LayoutKind.Sequential)] public struct Point { public int X; public int Y; }
+
         // Добавьте этот импорт в начало файла, рядом с другими using и DllImport
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -1089,6 +1977,25 @@ namespace Devktop
 
         [StructLayout(LayoutKind.Sequential)]
         public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_SYSKEYDOWN = 0x0104;
+
+        private static IntPtr _keyboardHookID = IntPtr.Zero;
+
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
 
         public class RecordedClick
         {
@@ -1163,6 +2070,13 @@ namespace Devktop
 
             _timeBetweenClicks.Start(); // Запускаем часы
             UpdateTimelineUI();
+
+            // ФОРСИРУЕМ ОКНО ПОВЕРХ ВСЕХ ИГР И ПРОЦЕССОВ ПРИ ЗАГРУЗКЕ
+            this.Loaded += (s, e) =>
+            {
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            };
         }
 
         private void LoadExistingMacro(string macroData)
@@ -1192,35 +2106,23 @@ namespace Devktop
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && wParam == (IntPtr)WM_LBUTTONDOWN && _isRecording)
+            // 0x0201 = Левая кнопка мыши
+            if (nCode >= 0 && wParam == (IntPtr)0x0201 && _isRecording)
             {
                 MSLLHOOKSTRUCT hookStruct = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                IntPtr hwnd = GetForegroundWindow();
 
-                if (hwnd != IntPtr.Zero)
+                int delay = (int)_timeBetweenClicks.ElapsedMilliseconds;
+                _clicksList.Add(new RecordedClick
                 {
-                    // Если клик по самой программе Devktop - пропускаем
-                    GetWindowThreadProcessId(hwnd, out uint pid);
-                    if (Process.GetProcessById((int)pid).ProcessName.ToLower() != "devktop")
-                    {
-                        // Лочимся намертво на ОДНО КОНКРЕТНОЕ ОКНО
-                        if (_lockedHwnd == IntPtr.Zero || _lockedHwnd == (IntPtr)1)
-                        {
-                            _lockedHwnd = hwnd;
-                            _timeBetweenClicks.Restart(); // Начинаем отсчет с первого клика
-                        }
-
-                        if (hwnd == _lockedHwnd)
-                        {
-                            int delay = (int)_timeBetweenClicks.ElapsedMilliseconds;
-                            _clicksList.Add(new RecordedClick { Number = _clicksList.Count + 1, X = hookStruct.pt.X, Y = hookStruct.pt.Y, DelayMs = delay });
-                            _timeBetweenClicks.Restart(); // Сброс таймера для следующего клика
-
-                            Dispatcher.Invoke(() => UpdateTimelineUI());
-                        }
-                    }
-                }
+                    Number = _clicksList.Count + 1,
+                    X = hookStruct.pt.X,
+                    Y = hookStruct.pt.Y,
+                    DelayMs = delay
+                });
+                _timeBetweenClicks.Restart();
+                Dispatcher.Invoke(() => UpdateTimelineUI());
             }
+
             return CallNextHookEx(_hookID, nCode, wParam, lParam);
         }
 

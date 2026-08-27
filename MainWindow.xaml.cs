@@ -84,6 +84,121 @@ namespace Devktop
         };
         private bool _isListeningForNewHotkey = false;
 
+        // === ПЕРЕМЕННЫЕ И ЛОГИКА МИКРОФОНА И СОХРАНЕНИЯ ===
+        private VoiceOverlayWindow _voiceMicWindow;
+        private bool _isListeningForMicHotkey = false;
+        private HashSet<System.Windows.Input.Key> _micCustomHotkey = new HashSet<System.Windows.Input.Key> { System.Windows.Input.Key.LeftAlt, System.Windows.Input.Key.V };
+
+        public void ToggleVoiceMic()
+        {
+            if (_voiceMicWindow == null) _voiceMicWindow = new VoiceOverlayWindow();
+            _voiceMicWindow.ToggleListening();
+        }
+
+        private void OnChangeMicHotkeyClick(object sender, RoutedEventArgs e)
+        {
+            _isListeningForMicHotkey = true;
+            _micCustomHotkey.Clear();
+            if (MicHotkeyBadgeContainer != null) MicHotkeyBadgeContainer.Children.Clear();
+            if (this.FindName("ChangeMicHotkeyBtn") is System.Windows.Controls.Button btn) btn.Content = "⏳ Зажимайте клавиши...";
+            this.Focus();
+        }
+
+        private void UpdateMicHotkeyBadgesUI()
+        {
+            if (MicHotkeyBadgeContainer == null) return;
+            MicHotkeyBadgeContainer.Children.Clear();
+            int index = 0;
+            foreach (var key in _micCustomHotkey)
+            {
+                if (index > 0) MicHotkeyBadgeContainer.Children.Add(new System.Windows.Controls.TextBlock { Text = "+", Foreground = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#8AB4F8")), FontSize = 16, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) });
+                Border badge = new Border { Background = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#2A2B2E")), BorderBrush = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString("#444746")), BorderThickness = new Thickness(1, 1, 1, 3), CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 8, 12, 8) };
+                badge.Child = new System.Windows.Controls.TextBlock { Text = key.ToString(), Foreground = System.Windows.Media.Brushes.White, FontWeight = FontWeights.Bold, FontSize = 13 };
+                MicHotkeyBadgeContainer.Children.Add(badge);
+                index++;
+            }
+        }
+
+        private void SaveHotkeys()
+        {
+            try
+            {
+                var data = new { LangKeys = _currentCustomHotkey.Select(k => (int)k).ToList(), MicKeys = _micCustomHotkey.Select(k => (int)k).ToList(), HudKeys = _hudCustomHotkey.Select(k => (int)k).ToList() };
+                System.IO.File.WriteAllText(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Devktop", "hotkeys.json"), System.Text.Json.JsonSerializer.Serialize(data));
+            }
+            catch { }
+        }
+
+        private void LoadHotkeys()
+        {
+            try
+            {
+                string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Devktop", "hotkeys.json");
+                if (System.IO.File.Exists(path))
+                {
+                    using (var doc = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText(path)))
+                    {
+                        if (doc.RootElement.TryGetProperty("LangKeys", out var langArr) && langArr.GetArrayLength() > 0) { _currentCustomHotkey.Clear(); foreach (var k in langArr.EnumerateArray()) _currentCustomHotkey.Add((System.Windows.Input.Key)k.GetInt32()); }
+                        if (doc.RootElement.TryGetProperty("MicKeys", out var micArr) && micArr.GetArrayLength() > 0) { _micCustomHotkey.Clear(); foreach (var k in micArr.EnumerateArray()) _micCustomHotkey.Add((System.Windows.Input.Key)k.GetInt32()); }
+                        if (doc.RootElement.TryGetProperty("HudKeys", out var hudArr) && hudArr.GetArrayLength() > 0) { _hudCustomHotkey.Clear(); foreach (var k in hudArr.EnumerateArray()) _hudCustomHotkey.Add((System.Windows.Input.Key)k.GetInt32()); }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            System.Windows.Input.Key pressedKey = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
+            if (pressedKey == System.Windows.Input.Key.None || pressedKey == System.Windows.Input.Key.ImeProcessed) return;
+
+            if (_isListeningForNewHotkey) { e.Handled = true; _currentCustomHotkey.Add(pressedKey); UpdateHotkeyBadgesUI(_currentCustomHotkey); }
+            else if (_isListeningForMicHotkey) { e.Handled = true; _micCustomHotkey.Add(pressedKey); UpdateMicHotkeyBadgesUI(); }
+            else if (_isListeningForHudHotkey) { e.Handled = true; _hudCustomHotkey.Add(pressedKey); UpdateHudHotkeyBadgesUI(); }
+        }
+
+        private void Window_PreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
+        {
+            if (_isListeningForNewHotkey && _currentCustomHotkey.Count > 0) { _isListeningForNewHotkey = false; if (this.FindName("ChangeHotkeyBtn") is System.Windows.Controls.Button btn) btn.Content = "Изменить сочетание"; SaveHotkeys(); }
+            else if (_isListeningForMicHotkey && _micCustomHotkey.Count > 0) { _isListeningForMicHotkey = false; if (this.FindName("ChangeMicHotkeyBtn") is System.Windows.Controls.Button btn) btn.Content = "Изменить сочетание"; SaveHotkeys(); }
+            else if (_isListeningForHudHotkey && _hudCustomHotkey.Count > 0) { _isListeningForHudHotkey = false; if (this.FindName("ChangeHudHotkeyBtn") is System.Windows.Controls.Button btn) btn.Content = "Изменить хоткей HUD"; SaveHotkeys(); }
+        }
+
+        private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int vkCode = Marshal.ReadInt32(lParam);
+                int wmMessage = wParam.ToInt32();
+
+                if (wmMessage == WM_KEYDOWN || wmMessage == WM_SYSKEYDOWN)
+                {
+                    _pressedVkKeys.Add(vkCode);
+                    if (_instance != null)
+                    {
+                        if (_instance._currentCustomHotkey.Count > 0 && !_instance._isListeningForNewHotkey && _instance._currentCustomHotkey.All(k => _pressedVkKeys.Contains(KeyInterop.VirtualKeyFromKey(k))))
+                            _instance.Dispatcher.InvokeAsync(() => _instance.TriggerLanguageSwitchAction());
+
+                        if (_instance._micCustomHotkey.Count > 0 && !_instance._isListeningForMicHotkey && _instance._micCustomHotkey.All(k => _pressedVkKeys.Contains(KeyInterop.VirtualKeyFromKey(k))))
+                        {
+                            _pressedVkKeys.Clear();
+                            _instance.Dispatcher.InvokeAsync(() => _instance.ToggleVoiceMic());
+                        }
+
+                        // ВЕСЬ БЛОК ВЫЗОВА БУФЕРА ОБМЕНА УДАЛЕН ОТСЮДА ДЛЯ РЕЛИЗА 1.1
+
+                        if (_instance._hudCustomHotkey.Count > 0 && !_instance._isListeningForHudHotkey && _instance._hudCustomHotkey.All(k => _pressedVkKeys.Contains(KeyInterop.VirtualKeyFromKey(k))))
+                        {
+                            _pressedVkKeys.Clear();
+                            _instance.Dispatcher.InvokeAsync(() => _instance.OnToggleHudInsideScreenClick(null, null));
+                        }
+                    }
+                }
+                else if (wmMessage == 0x0101 || wmMessage == 0x0105) _pressedVkKeys.Remove(vkCode);
+            }
+            return CallNextHookEx(_keyboardHookID, nCode, wParam, lParam);
+        }
+
         // Импорты Win32 API для смены языка активного окна
         private const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
         private const uint INPUTLANGCHANGE_FORWARD = 0x0002;
@@ -94,6 +209,64 @@ namespace Devktop
         // Двунаправленные словари для мгновенного перевода раскладок
         private static readonly Dictionary<char, char> EnToRu = new Dictionary<char, char>();
         private static readonly Dictionary<char, char> RuToEn = new Dictionary<char, char>();
+
+        // === ЛИМИТЫ МИКРОФОНА, HUD-ХОТКЕЙ И ДОНАТ ===
+        private bool _isListeningForHudHotkey = false;
+        private HashSet<System.Windows.Input.Key> _hudCustomHotkey = new HashSet<System.Windows.Input.Key> { System.Windows.Input.Key.LeftCtrl, System.Windows.Input.Key.H };
+
+        public void IncrementMicUsage()
+        {
+            try
+            {
+                string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Devktop", "mic_stats.json");
+                int count = 0; string month = DateTime.Now.ToString("yyyy-MM");
+                if (File.Exists(path)) { var doc = JsonDocument.Parse(File.ReadAllText(path)); if (doc.RootElement.TryGetProperty("Month", out var m) && m.GetString() == month) count = doc.RootElement.GetProperty("Count").GetInt32(); }
+                count++;
+                File.WriteAllText(path, JsonSerializer.Serialize(new { Month = month, Count = count }));
+                UpdateMicUsageUI(count);
+            }
+            catch { }
+        }
+
+        public void UpdateMicUsageUI(int count = -1)
+        {
+            try
+            {
+                if (count == -1)
+                {
+                    string path = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Devktop", "mic_stats.json");
+                    if (File.Exists(path)) { var doc = JsonDocument.Parse(File.ReadAllText(path)); if (doc.RootElement.TryGetProperty("Month", out var m) && m.GetString() == DateTime.Now.ToString("yyyy-MM")) count = doc.RootElement.GetProperty("Count").GetInt32(); else count = 0; }
+                    else count = 0;
+                }
+                if (this.FindName("MicUsageStatsText") is System.Windows.Controls.TextBlock tb) { tb.Text = $"Запросов: {count} (Лимит: ~14400 в день)"; tb.Foreground = count > 10000 ? Brushes.Orange : Brushes.LightGreen; }
+            }
+            catch { }
+        }
+
+        private void OnBuyMeACoffeeClick(object sender, RoutedEventArgs e) { try { Process.Start(new ProcessStartInfo("https://www.buymeacoffee.com/") { UseShellExecute = true }); } catch { } }
+
+        private void OnChangeHudHotkeyClick(object sender, RoutedEventArgs e)
+        {
+            _isListeningForHudHotkey = true; _hudCustomHotkey.Clear();
+            if (this.FindName("HudHotkeyBadgeContainer") is System.Windows.Controls.WrapPanel c) c.Children.Clear();
+            if (this.FindName("ChangeHudHotkeyBtn") is System.Windows.Controls.Button btn) btn.Content = "⏳ Зажимайте...";
+            this.Focus();
+        }
+
+        private void UpdateHudHotkeyBadgesUI()
+        {
+            if (this.FindName("HudHotkeyBadgeContainer") is System.Windows.Controls.WrapPanel c)
+            {
+                c.Children.Clear(); int index = 0;
+                foreach (var key in _hudCustomHotkey)
+                {
+                    if (index > 0) c.Children.Add(new System.Windows.Controls.TextBlock { Text = "+", Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#8AB4F8")), FontSize = 16, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) });
+                    Border badge = new Border { Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2A2B2E")), BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#444746")), BorderThickness = new Thickness(1, 1, 1, 3), CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 8, 12, 8) };
+                    badge.Child = new System.Windows.Controls.TextBlock { Text = key.ToString(), Foreground = Brushes.White, FontWeight = FontWeights.Bold, FontSize = 13 };
+                    c.Children.Add(badge); index++;
+                }
+            }
+        }
 
         static MainWindow()
         {
@@ -118,6 +291,7 @@ namespace Devktop
             if (ProfilesScreen != null) ProfilesScreen.Visibility = Visibility.Collapsed;
             if (HudScreen != null) HudScreen.Visibility = Visibility.Collapsed;
             if (LanguageSwitcherScreen != null) LanguageSwitcherScreen.Visibility = Visibility.Collapsed;
+            if (MicroScreen != null) MicroScreen.Visibility = Visibility.Collapsed;
             if (AddProfileScreen != null) AddProfileScreen.Visibility = Visibility.Collapsed;
             if (SettingsScreen != null) SettingsScreen.Visibility = Visibility.Collapsed;
         }
@@ -156,6 +330,15 @@ namespace Devktop
             ToggleSidebar(false);
         }
 
+        // 5. 
+        private void NavigateToMicro(object sender, RoutedEventArgs e)
+        {
+            HideAllScreens();
+            MainScreen.Visibility = Visibility.Visible;
+            MicroScreen.Visibility = Visibility.Visible;
+            ToggleSidebar(false);
+        }
+
         public void OnBackToMainClick(object sender, RoutedEventArgs e)
         {
             HideAllScreens();
@@ -163,7 +346,7 @@ namespace Devktop
             ProfilesScreen.Visibility = Visibility.Visible;
         }
 
-        private void OnToggleHudInsideScreenClick(object sender, RoutedEventArgs e)
+        public void OnToggleHudInsideScreenClick(object sender, RoutedEventArgs e)
         {
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string hudStateFile = System.IO.Path.Combine(appData, "Devktop", "hud_state.txt");
@@ -172,27 +355,26 @@ namespace Devktop
             {
                 _hudWindow = new KeyboardOverlayWindow();
                 _hudWindow.Show();
-                ToggleHudBtn.Content = "Выключить HUD";
+                if (this.FindName("ToggleHudBtn") is System.Windows.Controls.Button btn) btn.Content = "Выключить HUD";
 
-                // Синхронизация ползунка при старте
-                HudOpacitySlider.ValueChanged -= OnHudOpacityValueChanged;
-                HudOpacitySlider.Value = _hudWindow.CurrentConfig.Opacity;
-                HudOpacitySlider.ValueChanged += OnHudOpacityValueChanged;
-
-                ShowVisualHint("⌨️ Игровой HUD клавиатуры успешно включен!");
+                if (this.FindName("HudOpacitySlider") is System.Windows.Controls.Slider slider)
+                {
+                    slider.ValueChanged -= OnHudOpacityValueChanged;
+                    slider.Value = _hudWindow.CurrentConfig.Opacity;
+                    slider.ValueChanged += OnHudOpacityValueChanged;
+                }
                 try { System.IO.File.WriteAllText(hudStateFile, "ON"); } catch { }
             }
             else
             {
                 _hudWindow.Close();
                 _hudWindow = null;
-                ToggleHudBtn.Content = "Включить HUD";
-
-                // Сбрасываем кнопку изменения размера, если окно закрыли
-                EditHudBtn.Content = "🛠 Изменить размер и позицию";
-                EditHudBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#3C4043"));
-
-                ShowVisualHint("❌ Игровой HUD клавиатуры отключен.");
+                if (this.FindName("ToggleHudBtn") is System.Windows.Controls.Button btn) btn.Content = "Включить HUD";
+                if (this.FindName("EditHudBtn") is System.Windows.Controls.Button editBtn)
+                {
+                    editBtn.Content = "🛠 Изменить размер и позицию";
+                    editBtn.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#3C4043"));
+                }
                 try { System.IO.File.WriteAllText(hudStateFile, "OFF"); } catch { }
             }
         }
@@ -277,54 +459,6 @@ namespace Devktop
                     System.IO.File.WriteAllText(configFile, System.Text.Json.JsonSerializer.Serialize(cfg));
                 }
                 catch { }
-            }
-        }
-
-        // Этот метод должен вызываться при событии PreviewKeyDown всего окна!
-        // Убедись, что в конструкторе MainWindow написано: this.PreviewKeyDown += Window_PreviewKeyDown;
-        private void Window_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
-        {
-            System.Windows.Input.Key pressedKey = e.Key == System.Windows.Input.Key.System ? e.SystemKey : e.Key;
-
-            // Игнорируем пустые или системно-паразитные коды
-            if (pressedKey == System.Windows.Input.Key.None ||
-                pressedKey == System.Windows.Input.Key.ImeProcessed)
-                return;
-
-            if (_isListeningForNewHotkey)
-            {
-                e.Handled = true;
-
-                // Добавляем клавишу в набор (сколько угодно штук)
-                _currentCustomHotkey.Add(pressedKey);
-                UpdateHotkeyBadgesUI(_currentCustomHotkey);
-
-                HotkeyStatusHint.Text = $"Записано клавиш: {_currentCustomHotkey.Count}. Отпустите клавиши или подождите...";
-            }
-            else
-            {
-                // РЕАЛЬНЫЙ РЕЖИМ РАБОТЫ ХОТКЕЯ:
-                // Проверяем, зажаты ли ВСЕ клавиши из нашего набора одновременно
-                bool allMatch = _currentCustomHotkey.Count > 0 && _currentCustomHotkey.All(k => System.Windows.Input.Keyboard.IsKeyDown(k));
-
-                if (allMatch)
-                {
-                    e.Handled = true;
-                    TriggerLanguageSwitchAction();
-                }
-            }
-        }
-
-        // Отслеживаем отпускание клавиш в режиме настройки, чтобы зафиксировать комбинацию
-        private void Window_PreviewKeyUp(object sender, System.Windows.Input.KeyEventArgs e)
-        {
-            if (_isListeningForNewHotkey && _currentCustomHotkey.Count > 0)
-            {
-                // Если пользователь перестал удерживать клавиши — завершаем настройку
-                _isListeningForNewHotkey = false;
-                ChangeHotkeyBtn.Content = "Изменить сочетание";
-                HotkeyStatusHint.Text = "Многоклавишное сочетание успешно сохранено!";
-                ShowVisualHint($"✅ Новый хотей из {_currentCustomHotkey.Count} клавиш успешно активирован!");
             }
         }
 
@@ -477,52 +611,6 @@ namespace Devktop
         // Множество для глобального отслеживания зажатых виртуальных клавиш (VK) в Windows
         private static readonly HashSet<int> _pressedVkKeys = new HashSet<int>();
 
-        // 1. Обновленный глобальный хук клавиатуры
-        private static IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
-        {
-            if (nCode >= 0)
-            {
-                int vkCode = Marshal.ReadInt32(lParam);
-                int wmMessage = wParam.ToInt32();
-
-                // Если клавиша нажата (WM_KEYDOWN или WM_SYSKEYDOWN)
-                if (wmMessage == WM_KEYDOWN || wmMessage == WM_SYSKEYDOWN)
-                {
-                    _pressedVkKeys.Add(vkCode);
-
-                    // Проверяем, совпадает ли текущий набор зажатых клавиш с пользовательским хоткеем
-                    if (_instance != null && _instance._currentCustomHotkey.Count > 0 && !_instance._isListeningForNewHotkey)
-                    {
-                        bool allKeysPressed = true;
-                        foreach (var key in _instance._currentCustomHotkey)
-                        {
-                            int targetVk = KeyInterop.VirtualKeyFromKey(key);
-                            if (!_pressedVkKeys.Contains(targetVk))
-                            {
-                                allKeysPressed = false;
-                                break;
-                            }
-                        }
-
-                        // Если все клавиши комбинации зажаты одновременно
-                        if (allKeysPressed)
-                        {
-                            _instance.Dispatcher.InvokeAsync(() =>
-                            {
-                                _instance.TriggerLanguageSwitchAction();
-                            });
-                        }
-                    }
-                }
-                // Если клавиша отпущена (WM_KEYUP или WM_SYSKEYUP)
-                else if (wmMessage == 0x0101 || wmMessage == 0x0105)
-                {
-                    _pressedVkKeys.Remove(vkCode);
-                }
-            }
-            return CallNextHookEx(_keyboardHookID, nCode, wParam, lParam);
-        }
-
         // 3. Снятие хука при закрытии приложения (чтобы не забивать оперативную память ОС)
         protected override void OnClosed(EventArgs e)
         {
@@ -629,8 +717,9 @@ namespace Devktop
             this.PreviewKeyDown += Window_PreviewKeyDown;
             this.PreviewKeyUp += Window_PreviewKeyUp;
 
-            // ... остальной твой код конструктора ...
-            UpdateHotkeyBadgesUI(_currentCustomHotkey); // Инициализируем отрисовку дефолтных бэйджей при старте
+            LoadHotkeys(); // Загружаем сохраненные хоткеи
+            UpdateHotkeyBadgesUI(_currentCustomHotkey); // Отрисовка бэйджей языка
+            UpdateMicHotkeyBadgesUI(); // Отрисовка бэйджей микрофона
 
             // Автоматически берем версию проекта и пишем её в текст снизу
             var currentVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
@@ -679,12 +768,6 @@ namespace Devktop
             // Восстанавливаем состояние HUD (включен или выключен с прошлого раза)
             string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             string hudStateFile = System.IO.Path.Combine(appData, "Devktop", "hud_state.txt");
-            if (System.IO.File.Exists(hudStateFile) && System.IO.File.ReadAllText(hudStateFile) == "ON")
-            {
-                _hudWindow = new KeyboardOverlayWindow();
-                _hudWindow.Show();
-                ToggleHudBtn.Content = "Выключить HUD";
-            }
 
             // Запускаем красивую проверку обновлений
             CheckForUpdatesAsync(currentVersion);
@@ -1380,28 +1463,34 @@ namespace Devktop
         // Обрати внимание: добавлено слово async, чтобы можно было делать умные паузы Task.Delay
         private async void ExecuteProfile(AppProfile activeProfile)
         {
-            // ... закрытие программ оставляем как было (первый твой цикл) ...
             foreach (string appName in activeProfile.AppsToClose)
             {
-                Process[] processes = Process.GetProcessesByName(appName);
-                foreach (Process proc in processes)
+                foreach (Process proc in Process.GetProcessesByName(appName))
                 {
                     try { proc.CloseMainWindow(); if (!proc.WaitForExit(5000)) proc.Kill(); }
                     catch { }
                 }
             }
 
-            // ОТКРЫТИЕ И ВЫПОЛНЕНИЕ МАКРОСОВ
             foreach (string itemToOpen in activeProfile.AppsToOpen)
             {
                 if (File.Exists(itemToOpen) || itemToOpen.StartsWith("http"))
                 {
-                    SmartLaunchApp(itemToOpen);
+                    string lowerPath = itemToOpen.ToLower();
 
-                    // РУТИНА: Ждем 2.5 секунды, чтобы окно успело появиться
+                    // === ФИЧА: ПРАВИЛЬНЫЙ ЗАПУСК БРАУЗЕРА БЕЗ ПУСТЫХ ОКОН ===
+                    if (RestoreBrowserCheckBox != null && RestoreBrowserCheckBox.IsChecked == true &&
+                       (lowerPath.Contains("chrome") || lowerPath.Contains("msedge") || lowerPath.Contains("opera") || lowerPath.Contains("brave") || lowerPath.Contains("yandex")))
+                    {
+                        SmartLaunchApp(itemToOpen, "--restore-last-session"); // Запускаем СРАЗУ с нужной командой
+                    }
+                    else
+                    {
+                        SmartLaunchApp(itemToOpen, "");
+                    }
+
                     await Task.Delay(2500);
 
-                    // ОБУЧЕНИЕ: Если для этой программы есть записанный макрос — выполняем его физически!
                     if (activeProfile.Macros != null && activeProfile.Macros.ContainsKey(itemToOpen))
                     {
                         string macroData = activeProfile.Macros[itemToOpen];
@@ -1412,9 +1501,9 @@ namespace Devktop
                             string[] parts = click.Split(',');
                             if (parts.Length == 3 && int.TryParse(parts[0], out int x) && int.TryParse(parts[1], out int y) && int.TryParse(parts[2], out int delayMs))
                             {
-                                await Task.Delay(delayMs); // Ждем записанное время между кликами
-                                SetCursorPos(x, y);        // Перемещаем курсор
-                                mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, x, y, 0, 0); // Кликаем!
+                                await Task.Delay(delayMs);
+                                SetCursorPos(x, y);
+                                mouse_event(0x0002 | 0x0004, x, y, 0, UIntPtr.Zero);
                             }
                         }
                     }
@@ -1424,16 +1513,19 @@ namespace Devktop
             try { new System.Media.SoundPlayer(Properties.Resources.success).Play(); } catch { }
         }
 
-        // РУТИННЫЙ ХЕЛПЕР ДЛЯ БЕЗОПАСНОГО ЗАПУСКА ЯРЛЫКОВ И ПРОГРАММ
-        private void SmartLaunchApp(string path)
+        private void SmartLaunchApp(string path, string args)
         {
             try
             {
+                string dir = "";
+                try { dir = Path.GetDirectoryName(path); } catch { } // Защита от ссылок http://
+
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = path,
-                    UseShellExecute = true, // ОБЯЗАТЕЛЬНО для работы ярлыков .lnk
-                    WorkingDirectory = System.IO.Path.GetDirectoryName(path)
+                    Arguments = args, // Передаем аргументы запуска
+                    UseShellExecute = true,
+                    WorkingDirectory = dir
                 };
                 Process.Start(psi);
             }
@@ -1476,42 +1568,21 @@ namespace Devktop
         // Обрати внимание на слово async перед void — оно разрешает использовать паузы, не вешая интерфейс
         public async void ScanRunningProcessesToClose(object sender, RoutedEventArgs e)
         {
-            // 1. Пытаемся превратить отправителя (sender) в кнопку, которая запустила сканирование
             System.Windows.Controls.Button scanButton = sender as System.Windows.Controls.Button;
-
-            if (scanButton != null)
-            {
-                scanButton.Content = "⏳ Ищу..."; // Меняем текст на кнопке
-                scanButton.IsEnabled = false;      // Выключаем ее, чтобы пользователь не спамил кликами
-            }
-
-            // 2. Очищаем старый список
+            if (scanButton != null) { scanButton.Content = "⏳ Ищу..."; scanButton.IsEnabled = false; }
             AppsToCloseList.Items.Clear();
 
-            // 3. Получаем массив процессов
-            Process[] allProcesses = Process.GetProcesses();
+            var uniqueProcesses = Process.GetProcesses()
+                .Where(p => !string.IsNullOrEmpty(p.MainWindowTitle) && !p.ProcessName.Equals("Devktop", StringComparison.OrdinalIgnoreCase))
+                .Select(p => p.ProcessName).Distinct().ToList();
 
-            foreach (Process proc in allProcesses)
+            foreach (string procName in uniqueProcesses)
             {
-                if (!string.IsNullOrEmpty(proc.MainWindowTitle) && !proc.ProcessName.Equals("Devktop", StringComparison.OrdinalIgnoreCase))
-                {
-                    // Добавляем процесс в список
-                    AppsToCloseList.Items.Add(proc.ProcessName);
-
-                    // МАГИЯ ЗАДЕРЖКИ: Приостанавливаем этот цикл на 500 миллисекунд.
-                    // За это время WPF успеет красиво отрисовать анимацию выплывания для этого элемента!
-                    await System.Threading.Tasks.Task.Delay(500);
-                }
+                AppsToCloseList.Items.Add(procName);
+                await Task.Delay(30);
             }
 
-            // 4. Когда всё закончилось — возвращаем кнопку в исходный вид
-            if (scanButton != null)
-            {
-                scanButton.Content = "Сканировать";
-                scanButton.IsEnabled = true;
-            }
-
-            // Обновляем список на всякий случай
+            if (scanButton != null) { scanButton.Content = "🔍 Сканировать систему"; scanButton.IsEnabled = true; }
             AppsToCloseList.Items.Refresh();
         }
 
